@@ -1,0 +1,51 @@
+{
+  "profile": "performance",
+  "hotTurns": 8,
+  "cacheEpochStep": 4,
+  "minEpochSavingsTokens": 6000,
+  "maxOldToolOutputChars": 6000,
+  "maxWriteInputChars": 8000,
+  "maxHotToolOutputChars": 32000,
+  "maxOldReasoningChars": 0,
+  "frontierNoiseClean": true,
+  "frontierLogChars": 0,
+  "cacheRoiGate": false,
+  "minEpochSavingsRatio": 0.28,
+  "pressureBypassRatio": 0.45,
+  "maxImmediateVaultChars": 12000,
+  "adaptiveSmallWindow": true,
+  "vaultRetentionDays": 14,
+  "defaultContextLimit": 200000,
+  "compaction": {
+    "autoTrigger": true,
+    "triggerRatio": 0.62,
+    "warnRatio": 0.5,
+    "cooldownMs": 120000,
+    "minTurnsBetween": 6,
+    "maxLedgerChars": 7500,
+    "maxVaultIndexEntries": 35
+  },
+  "protectedTools": [
+    "todowrite",
+    "skill",
+    "lucidsieve_anchor_pin",
+    "lucidsieve_context_pulse",
+    "lucidsieve_vault_recall",
+    "lucidsieve_vault_search",
+    "lucidsieve_session_handoff"
+  ],
+  "protectedFilePatterns": [
+    "AGENTS.md",
+    "GEMINI.md",
+    "CLAUDE.md",
+    "implementation_plan.md",
+    "HANDOFF.md",
+    "*.spec.md"
+  ],
+  "testMode": {
+    "enabled": false,
+    "dryRun": false,
+    "trace": false,
+    "preset": "none"
+  }
+}
