@@ -121,15 +121,29 @@ describe('LucidSieve Local MCP Server (stdio JSON-RPC 2.0)', () => {
             arguments: { next_step: 'Verify final release checks' },
           },
         },
+        {
+          jsonrpc: '2.0',
+          id: 8,
+          method: 'tools/call',
+          params: {
+            name: 'lucidsieve_vault_store',
+            arguments: {
+              tool: 'bash',
+              target: 'npm test',
+              content: 'line1\nAssertionError: broken auth\nline3\n',
+              is_error: true,
+            },
+          },
+        },
       ];
 
       const responses = await runMcpSession(requests, dir);
-      assert.equal(responses.length, 7);
+      assert.equal(responses.length, 8);
 
       // 1. initialize
       assert.equal(responses[0].result.serverInfo.name, 'lucidsieve');
       // 2. tools/list
-      assert.equal(responses[1].result.tools.length, 5);
+      assert.equal(responses[1].result.tools.length, 6);
       // 3. anchor_pin
       assert.match(responses[2].result.content[0].text, /Pinned \[invariant\] "zero-deps"/);
       // 4. vault_recall
@@ -145,6 +159,9 @@ describe('LucidSieve Local MCP Server (stdio JSON-RPC 2.0)', () => {
       assert.match(responses[6].result.content[0].text, /zero-deps/);
       assert.match(responses[6].result.content[0].text, /#v001/);
       assert.match(responses[6].result.content[0].text, /Verify final release checks/);
+      // 8. vault_store
+      assert.match(responses[7].result.content[0].text, /\[LucidSieve Vault #v002 \| bash npm test/);
+      assert.match(responses[7].result.content[0].text, /AssertionError: broken auth/);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

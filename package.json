@@ -1,16 +1,18 @@
 {
   "name": "lucidsieve",
-  "version": "3.2.0",
-  "description": "Zero-dependency cache-stable context pruner, lossless disk vault, anti-amnesia compaction engine, and MCP server for OpenCode & Gambiarra Infinite",
+  "version": "4.0.0",
+  "description": "Zero-dependency cache-stable context pruner, lossless disk vault, anti-amnesia compaction engine, and universal MCP + hook bridge for OpenCode, Gambiarra Infinite, Claude Code, Gemini CLI, Codex CLI & Cursor",
   "type": "module",
   "main": "./src/plugin/index.mjs",
   "exports": {
     ".": "./src/plugin/index.mjs",
     "./plugin": "./src/plugin/index.mjs",
-    "./mcp": "./src/mcp/server.mjs"
+    "./mcp": "./src/mcp/server.mjs",
+    "./hook": "./src/adapters/universal-hook.mjs"
   },
   "bin": {
-    "lucidsieve-mcp": "./src/mcp/server.mjs"
+    "lucidsieve-mcp": "./src/mcp/server.mjs",
+    "lucidsieve-hook": "./src/adapters/universal-hook.mjs"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
@@ -20,7 +22,13 @@
     "lab:shadow": "node scripts/lab.mjs --mode shadow",
     "lab:fast": "node scripts/lab.mjs --mode accelerated",
     "lab:off": "node scripts/lab.mjs --mode off",
+    "install:all": "node scripts/install-agents.mjs --target all",
     "install:opencode": "node scripts/install.mjs",
+    "install:claude": "node scripts/install-agents.mjs --target claude",
+    "install:gemini": "node scripts/install-agents.mjs --target gemini",
+    "install:codex": "node scripts/install-agents.mjs --target codex",
+    "install:cursor": "node scripts/install-agents.mjs --target cursor",
+    "uninstall:all": "node scripts/install-agents.mjs --target all --uninstall",
     "uninstall:opencode": "node scripts/uninstall.mjs",
     "doctor": "node scripts/doctor.mjs",
     "mcp": "node src/mcp/server.mjs"
@@ -29,6 +37,10 @@
     "opencode",
     "opencode-plugin",
     "gambiarra-infinite",
+    "claude-code",
+    "gemini-cli",
+    "codex",
+    "cursor",
     "context-pruning",
     "compaction",
     "mcp",

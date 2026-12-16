@@ -14,11 +14,12 @@
 
 import { getDataDir, loadConfig, resolveSessionId } from '../core/config.mjs';
 import { loadLedger, pinAnchor, unpinAnchor } from '../core/ledger.mjs';
-import { listVaultIndex, recallFromVault, searchVault } from '../core/vault.mjs';
+import { buildVaultStub, extractSignalSummary } from '../core/noise-trimmer.mjs';
+import { listVaultIndex, recallFromVault, searchVault, storeInVault } from '../core/vault.mjs';
 
 const SERVER_INFO = {
   name: 'lucidsieve',
-  version: '3.2.0',
+  version: '4.0.0',
 };
 
 const PROTOCOL_VERSION = '2024-11-05';
@@ -144,6 +145,41 @@ export const TOOLS = [
           description: 'Optional immediate next concrete action to include in the handoff.',
         },
       },
+    },
+  },
+  {
+    name: 'lucidsieve_vault_store',
+    description:
+      'Archive a large raw log, code snippet, or JSON payload losslessly into the session Vault and return a compact distilled stub with its #vNNN reference ID. Useful across Claude Code, Gemini CLI, Codex, Cursor, and OpenCode.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        content: {
+          type: 'string',
+          description: 'Raw content to store losslessly in the Vault.',
+        },
+        tool: {
+          type: 'string',
+          description: 'Source label or tool name (e.g. "bash", "grep", "read", "http_get").',
+        },
+        target: {
+          type: 'string',
+          description: 'Optional file path, command, or label for the archived payload.',
+        },
+        summary: {
+          type: 'string',
+          description: 'Optional short summary (auto-extracted if omitted).',
+        },
+        is_error: {
+          type: 'boolean',
+          description: 'Set true if the payload is an error log.',
+        },
+        session_id: {
+          type: 'string',
+          description: 'Optional session ID. Omit to automatically use the active session.',
+        },
+      },
+      required: ['content'],
     },
   },
 ];
@@ -291,6 +327,34 @@ export function handleToolCall(name, args = {}, dataDir = getDataDir()) {
       }
     }
     return textResult(lines.join('\n'));
+  }
+
+  if (name === 'lucidsieve_vault_store') {
+    const rawContent = typeof args?.content === 'string' ? args.content : '';
+    if (!rawContent) {
+      return textResult('Error: "content" must be a non-empty string.', true);
+    }
+    const toolLabel = String(args?.tool || 'archive').trim() || 'archive';
+    const target = String(args?.target || '').trim();
+    const isError = Boolean(args?.is_error);
+    const summary =
+      typeof args?.summary === 'string' && args.summary.trim()
+        ? args.summary.trim()
+        : extractSignalSummary(toolLabel, rawContent, target);
+    const entry = storeInVault(
+      sessionId,
+      { tool: toolLabel, target, summary, content: rawContent },
+      dataDir,
+    );
+    const stub = buildVaultStub({
+      refId: entry.refId,
+      tool: toolLabel,
+      target,
+      content: rawContent,
+      reason: 'archived',
+      isError,
+    });
+    return textResult(stub);
   }
 
   return textResult(`Unknown tool: ${name}`, true);

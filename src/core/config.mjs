@@ -41,6 +41,7 @@ export const DEFAULT_CONFIG = Object.freeze({
     'lucidsieve_context_pulse',
     'lucidsieve_vault_recall',
     'lucidsieve_vault_search',
+    'lucidsieve_vault_store',
     'lucidsieve_session_handoff',
   ],
   protectedFilePatterns: [
