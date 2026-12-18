@@ -365,7 +365,8 @@ describe('LucidSieve v3: Structural Distillers, Priority Compaction, Bounded Vau
 
       // Cross-session search fallback from an empty newer session finds s-vault-1 content
       storeInVault('s-vault-1', { tool: 'read', target: 'src/x.ts', summary: 'canary', content: 'CROSS_SESSION_CANARY_TOKEN' }, dir);
-      const crossRes = searchVault('s-vault-empty', 'CROSS_SESSION_CANARY_TOKEN', {}, dir);
+      assert.equal(searchVault('s-vault-empty', 'CROSS_SESSION_CANARY_TOKEN', {}, dir).results.length, 0);
+      const crossRes = searchVault('s-vault-empty', 'CROSS_SESSION_CANARY_TOKEN', { crossSession: true }, dir);
       assert.equal(crossRes.ok, true);
       assert.equal(crossRes.results.length, 1);
       assert.equal(crossRes.results[0].sessionId, 's-vault-1');

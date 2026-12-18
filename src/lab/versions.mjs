@@ -99,6 +99,7 @@ export const VERSION_PROFILES = Object.freeze([
     config: {
       ...DEFAULT_CONFIG,
       ...PERFORMANCE_PRESET,
+      costAwarePruning: false, // Historical v3.1 behavior
       compaction: {
         ...DEFAULT_CONFIG.compaction,
         ...PERFORMANCE_PRESET.compaction,
@@ -201,6 +202,8 @@ function simulateProfileVersion(profile, sharedTranscript, rawBaselineTokens, mo
         cumulativeRawTokens,
         epochAdvanced: Boolean(res.epochAdvanced),
         prefixMutated: Boolean(res.prefixMutated),
+        preservedPrefixTokens: res.preservedPrefixTokens,
+        costDecision: res.costDecision,
         prunedParts: Number(res.prunedParts) || 0,
       });
     }

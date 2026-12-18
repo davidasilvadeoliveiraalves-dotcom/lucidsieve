@@ -21,6 +21,7 @@ import {
   getDataDir,
   resolveEffectiveConfig,
   sanitizeSessionId,
+  projectSessionId,
   touchActiveSession,
 } from '../core/config.mjs';
 import {
@@ -191,7 +192,7 @@ function createHostModelLimitResolver() {
   return { ingest, refreshFromClient, lookup };
 }
 
-function resolveSessionIdFromMessages(input, messages) {
+function resolveSessionIdFromMessages(input, messages, directory) {
   if (input?.sessionID) return sanitizeSessionId(input.sessionID);
   if (Array.isArray(messages)) {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -199,7 +200,7 @@ function resolveSessionIdFromMessages(input, messages) {
       if (sid) return sanitizeSessionId(sid);
     }
   }
-  return 'default';
+  return projectSessionId(directory);
 }
 
 /**
@@ -246,7 +247,7 @@ export const LucidSievePlugin = async ({ client, directory, configOverride } = {
         const isTracing = Boolean(config.testMode?.enabled && (config.testMode?.trace || config.testMode?.dryRun));
         const toolName = String(input?.tool || output?.tool || '');
         if (!toolName) return;
-        const sessionId = sanitizeSessionId(input?.sessionID || output?.sessionID || 'default');
+        const sessionId = sanitizeSessionId(input?.sessionID || output?.sessionID || projectSessionId(directory));
         touchActiveSession(sessionId, { directory }, dataDir);
 
         const args = input?.args || output?.args || {};
@@ -320,7 +321,7 @@ export const LucidSievePlugin = async ({ client, directory, configOverride } = {
         const config = getConfig();
         const isDryRun = Boolean(config.testMode?.enabled && config.testMode?.dryRun);
         const isTracing = Boolean(config.testMode?.enabled && (config.testMode?.trace || config.testMode?.dryRun));
-        const sessionId = resolveSessionIdFromMessages(input, output.messages);
+        const sessionId = resolveSessionIdFromMessages(input, output.messages, directory);
         touchActiveSession(sessionId, { directory }, dataDir);
 
         if (!isDryRun) {
@@ -383,6 +384,8 @@ export const LucidSievePlugin = async ({ client, directory, configOverride } = {
               activeBoundary: pruneResult.activeBoundary,
               epochAdvanced: pruneResult.epochAdvanced,
               prefixMutated: pruneResult.prefixMutated,
+              preservedPrefixTokens: pruneResult.preservedPrefixTokens,
+              costDecision: pruneResult.costDecision,
               frontierPrunedParts: pruneResult.frontierPrunedParts,
               prunedParts: pruneResult.prunedParts,
               tokensBefore: pruneResult.estimatedTokensBefore,
@@ -418,8 +421,8 @@ export const LucidSievePlugin = async ({ client, directory, configOverride } = {
         const config = getConfig();
         const isDryRun = Boolean(config.testMode?.enabled && config.testMode?.dryRun);
         const isTracing = Boolean(config.testMode?.enabled && (config.testMode?.trace || config.testMode?.dryRun));
-        const sessionId = sanitizeSessionId(input?.sessionID || 'default');
-        const block = buildCompactionBlock(sessionId, config, dataDir);
+        const sessionId = sanitizeSessionId(input?.sessionID || projectSessionId(directory));
+        const block = buildCompactionBlock(sessionId, config, dataDir, directory);
 
         if (!isDryRun) {
           if (Array.isArray(output.context)) {
@@ -518,7 +521,7 @@ async function setup(ctx) {
       const config = getConfig();
       const isDryRun = Boolean(config.testMode?.enabled && config.testMode?.dryRun);
       const isTracing = Boolean(config.testMode?.enabled && (config.testMode?.trace || config.testMode?.dryRun));
-      const sessionId = sanitizeSessionId(event.sessionID || 'default');
+      const sessionId = sanitizeSessionId(event.sessionID || projectSessionId(ctx.directory));
       touchActiveSession(sessionId, { directory: ctx.directory }, dataDir);
       if (!isDryRun) {
         captureObjectiveFromMessages(sessionId, event.messages, dataDir);
@@ -533,7 +536,7 @@ async function setup(ctx) {
       });
 
       if (!isDryRun && hookName === 'compaction') {
-        const block = buildCompactionBlock(sessionId, config, dataDir);
+        const block = buildCompactionBlock(sessionId, config, dataDir, ctx.directory);
         const alreadyPresent = event.messages.some(
           (m) =>
             Array.isArray(m.content) &&
@@ -561,6 +564,8 @@ async function setup(ctx) {
             activeBoundary: pruneResult.activeBoundary,
             epochAdvanced: pruneResult.epochAdvanced,
             prefixMutated: pruneResult.prefixMutated,
+            preservedPrefixTokens: pruneResult.preservedPrefixTokens,
+            costDecision: pruneResult.costDecision,
             frontierPrunedParts: pruneResult.frontierPrunedParts,
             prunedParts: pruneResult.prunedParts,
             tokensSaved: pruneResult.tokensSaved,
@@ -590,7 +595,7 @@ async function setup(ctx) {
           const isDryRun = Boolean(config.testMode?.enabled && config.testMode?.dryRun);
           const toolName = String(event?.tool || event?.toolName || '');
           if (!toolName || isDryRun) return;
-          const sessionId = sanitizeSessionId(event?.sessionID || 'default');
+          const sessionId = sanitizeSessionId(event?.sessionID || projectSessionId(ctx.directory));
           const args = event?.args || event?.input || {};
           const rawOut =
             typeof event?.output === 'string'

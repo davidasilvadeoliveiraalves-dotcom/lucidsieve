@@ -4,75 +4,78 @@ import path from 'path';
 import { getDataDir, getSessionDir, sanitizeSessionId } from './config.mjs';
 
 const INDEX_FILENAME = 'vault-index.json';
-const INDEX_CACHE_MAX = 64;
-const indexCache = new Map();
+const waitCell = new Int32Array(new SharedArrayBuffer(4));
+const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
 
-function cloneIndex(index) {
-  return {
-    ...index,
-    entries: Array.isArray(index.entries) ? index.entries.map((e) => ({ ...e })) : [],
-  };
+function lockPath(dir) {
+  return path.join(path.dirname(path.dirname(dir)), 'vault-locks', path.basename(dir));
 }
 
-function setCachedIndex(filePath, mtimeMs, size, data, dirty = false) {
-  if (indexCache.size >= INDEX_CACHE_MAX && !indexCache.has(filePath)) {
-    const oldestKey = indexCache.keys().next().value;
-    const oldestVal = indexCache.get(oldestKey);
-    if (oldestVal && oldestVal.dirty) {
-      try {
-        writeJsonSafe(oldestKey, oldestVal.data);
-      } catch {
-        /* ignore */
-      }
+// mkdir is exclusive across processes. Never steal a lock from a slow writer.
+function withLock(dir, run, timeout = 2000) {
+  const lock = lockPath(dir);
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  const deadline = performance.now() + timeout;
+  while (true) {
+    try {
+      fs.mkdirSync(lock);
+      break;
+    } catch (err) {
+      // Windows may report access denied while the previous directory is
+      // delete-pending. A retry must still acquire the lock exclusively.
+      const pending = process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(err.code);
+      if ((!pending && err.code !== 'EEXIST') || performance.now() >= deadline) throw err;
+      Atomics.wait(waitCell, 0, 0, 5);
     }
-    indexCache.delete(oldestKey);
   }
-  indexCache.set(filePath, { mtimeMs, size, dirty, data: cloneIndex(data) });
+  try { return run(); }
+  finally { fs.rmdirSync(lock); }
 }
 
-function readJsonSafe(filePath, fallback) {
-  const cached = indexCache.get(filePath);
-  if (cached && cached.dirty) {
-    return cloneIndex(cached.data);
-  }
+function atomicWrite(file, bytes) {
+  const tmp = file + '.' + crypto.randomUUID() + '.tmp';
   try {
-    const stat = fs.statSync(filePath);
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-      return cloneIndex(cached.data);
-    }
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (parsed && typeof parsed === 'object' && Array.isArray(parsed.entries)) {
-      setCachedIndex(filePath, stat.mtimeMs, stat.size, parsed, false);
-      return cloneIndex(parsed);
-    }
-    return parsed;
+    fs.writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600, flush: true });
+    fs.renameSync(tmp, file);
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+function validFile(file, hash) {
+  try { return digest(fs.readFileSync(file)) === hash; }
+  catch (err) {
+    if (err.code === 'ENOENT') return false;
+    throw err;
+  }
+}
+
+// Optional 16 KiB byte blocks. Concatenate before UTF-8 decoding so a block
+// boundary inside a multibyte character is lossless. Blocks never span sessions.
+function storeBlocks(dir, content) {
+  const bytes = Buffer.from(content);
+  const root = path.join(dir, 'blocks');
+  fs.mkdirSync(root, { recursive: true });
+  const blocks = [];
+  for (let i = 0; i < bytes.length; i += 16384) {
+    const part = bytes.subarray(i, i + 16384);
+    const hash = digest(part);
+    const file = path.join(root, hash);
+    if (!validFile(file, hash)) atomicWrite(file, part);
+    blocks.push(hash);
+  }
+  return blocks;
+}
+
+function readEntry(dir, entry) {
+  try {
+    const bytes = entry.blocks
+      ? Buffer.concat(entry.blocks.map(id => fs.readFileSync(path.join(dir, 'blocks', id))))
+      : fs.readFileSync(path.join(dir, entry.refId + '.txt'));
+    return digest(bytes) === entry.hash ? bytes : null;
   } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      indexCache.delete(filePath);
-    }
-    return fallback;
-  }
-}
-
-function writeJsonSafe(filePath, data) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const payload = JSON.stringify(data, null, 2);
-  const rand = crypto.randomBytes(3).toString('hex');
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${rand}.tmp`;
-  fs.writeFileSync(tmpPath, payload, 'utf8');
-  try {
-    fs.renameSync(tmpPath, filePath);
-  } catch {
-    fs.writeFileSync(filePath, payload, 'utf8');
-    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
-  }
-  try {
-    const stat = fs.statSync(filePath);
-    if (data && typeof data === 'object' && Array.isArray(data.entries)) {
-      setCachedIndex(filePath, stat.mtimeMs, stat.size, data);
-    }
-  } catch {
-    indexCache.delete(filePath);
+    if (err.code === 'ENOENT') return null;
+    throw err;
   }
 }
 
@@ -99,11 +102,19 @@ export function buildSafeRegex(queryStr) {
   }
 }
 
-function loadIndex(sessionId, dataDir = getDataDir()) {
-  const indexPath = getIndexPath(sessionId, dataDir);
-  const raw = readJsonSafe(indexPath, null);
-  if (raw && typeof raw === 'object' && Array.isArray(raw.entries)) {
+function loadIndex(sessionId, dataDir = getDataDir(), indexPath = getIndexPath(sessionId, dataDir)) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+    if (raw?.sessionId !== sanitizeSessionId(sessionId)
+        || !Number.isSafeInteger(raw?.nextSeq) || raw.nextSeq < 1 || !Array.isArray(raw.entries)
+        || raw.entries.some(e => !/^v\d+$/.test(e?.refId) || !/^[a-f0-9]{64}$/.test(e.hash)
+          || (e.blocks != null && (!Array.isArray(e.blocks) || e.blocks.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)))))
+        || new Set(raw.entries.map(e => e.refId)).size !== raw.entries.length) {
+      throw new Error('Invalid Vault index: ' + indexPath);
+    }
     return raw;
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
   }
   return {
     version: 1,
@@ -122,35 +133,69 @@ export function normalizeRefId(refId) {
   return raw;
 }
 
-export function storeInVault(sessionId, payload, dataDir = getDataDir(), options = {}) {
-  const cleanSession = sanitizeSessionId(sessionId);
-  const deferIndexWrite = Boolean(options?.deferIndexWrite);
+export function storeInVault(sessionId, payload, dataDir = getDataDir()) {
+  const dir = getSessionDir(sessionId, dataDir);
+  return withLock(dir, () => commitEntry(sessionId, payload, dataDir));
+}
+
+function commitEntry(cleanSession, payload, dataDir) {
   const indexPath = getIndexPath(cleanSession, dataDir);
+  const vaultDir = getVaultDir(cleanSession, dataDir);
+  fs.mkdirSync(vaultDir, { recursive: true });
   const content = typeof payload?.content === 'string'
     ? payload.content
     : JSON.stringify(payload?.content ?? '', null, 2);
 
-  const hash = crypto.createHash('sha256').update(content, 'utf8').digest('hex');
+  // The pending snapshot is published only after all payloads are complete.
+  // If publication failed, finish it before allocating another reference.
+  const pending = indexPath + '.pending';
+  if (fs.existsSync(pending)) {
+    const next = loadIndex(cleanSession, dataDir, pending);
+    const current = loadIndex(cleanSession, dataDir);
+    if (next.sessionId !== sanitizeSessionId(cleanSession) || next.nextSeq < current.nextSeq ||
+        current.entries.some((e, i) => e.hash !== next.entries[i]?.hash || e.refId !== next.entries[i]?.refId) ||
+        next.entries.slice(current.entries.length).some(e => !readEntry(vaultDir, e))) {
+      throw new Error('Cannot safely replay pending Vault snapshot');
+    }
+    fs.renameSync(pending, indexPath);
+  }
+  function publish(index) {
+    atomicWrite(pending, JSON.stringify(index));
+    fs.renameSync(pending, indexPath);
+  }
+  const hash = digest(content);
   const index = loadIndex(cleanSession, dataDir);
-  const existing = index.entries.find((e) => e.hash === hash);
+  const existing = index.entries.find(e => e.hash === hash);
   if (existing) {
+    const file = path.join(vaultDir, existing.refId + '.txt');
+    if (existing.blocks) existing.blocks = storeBlocks(vaultDir, content);
+    else if (!validFile(file, hash)) atomicWrite(file, content);
     existing.hits = (existing.hits || 1) + 1;
     existing.lastSeenAt = new Date().toISOString();
-    if (deferIndexWrite) {
-      const prev = indexCache.get(indexPath);
-      setCachedIndex(indexPath, prev?.mtimeMs ?? 0, prev?.size ?? 0, index, true);
-    } else {
-      writeJsonSafe(indexPath, index);
-    }
+    publish(index);
     return existing;
   }
 
-  const refId = formatRefId(index.nextSeq++);
-  const vaultDir = getVaultDir(cleanSession, dataDir);
-  fs.mkdirSync(vaultDir, { recursive: true });
-
-  const filePath = path.join(vaultDir, `${refId}.txt`);
-  fs.writeFileSync(filePath, content, 'utf8');
+  // Never overwrite an orphan left by an interrupted commit.
+  const blocks = process.env.LUCIDSIEVE_BLOCKS === '1' && Buffer.byteLength(content) >= 32768
+    ? storeBlocks(vaultDir, content) : undefined;
+  let refId;
+  for (;;) {
+    if (!Number.isSafeInteger(index.nextSeq)) throw new Error('Vault sequence exhausted');
+    refId = formatRefId(index.nextSeq++);
+    if (index.entries.some(e => e.refId === refId)) continue;
+    if (blocks) {
+      if (fs.existsSync(path.join(vaultDir, refId + '.txt'))) continue;
+      break;
+    }
+    try {
+      fs.writeFileSync(path.join(vaultDir, refId + '.txt'), content,
+        { encoding: 'utf8', flag: 'wx', mode: 0o600, flush: true });
+      break;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+  }
 
   const lines = content ? content.split(/\r?\n/).length : 0;
   const entry = {
@@ -161,28 +206,43 @@ export function storeInVault(sessionId, payload, dataDir = getDataDir(), options
     lines,
     chars: content.length,
     hash,
+    blocks,
     hits: 1,
     createdAt: new Date().toISOString(),
     lastSeenAt: new Date().toISOString(),
   };
 
   index.entries.push(entry);
-  if (deferIndexWrite) {
-    const prev = indexCache.get(indexPath);
-    setCachedIndex(indexPath, prev?.mtimeMs ?? 0, prev?.size ?? 0, index, true);
-  } else {
-    writeJsonSafe(indexPath, index);
-  }
+  publish(index);
   return entry;
 }
 
-export function flushVaultIndex(sessionId, dataDir = getDataDir()) {
-  const cleanSession = sanitizeSessionId(sessionId);
-  const indexPath = getIndexPath(cleanSession, dataDir);
-  const cached = indexCache.get(indexPath);
-  if (cached && cached.dirty) {
-    writeJsonSafe(indexPath, cached.data);
+// Compatibility for callers using the old deferred-write API.
+export function flushVaultIndex() {}
+
+export function auditVault(dataDir = getDataDir()) {
+  const root = path.join(dataDir, 'sessions');
+  const issues = [];
+  let checked = 0;
+  if (fs.existsSync(root)) {
+    for (const dir of fs.readdirSync(root, { withFileTypes: true })) {
+      if (!dir.isDirectory()) continue;
+      try {
+        const vault = getVaultDir(dir.name, dataDir);
+        if (fs.existsSync(lockPath(path.join(root, dir.name)))) issues.push(dir.name + ': locked');
+        if (fs.existsSync(getIndexPath(dir.name, dataDir) + '.pending')) issues.push(dir.name + ': pending');
+        const files = new Set(fs.existsSync(vault) ? fs.readdirSync(vault) : []);
+        for (const e of listVaultIndex(dir.name, dataDir)) {
+          checked++;
+          const name = e.refId + '.txt';
+          files.delete(name);
+          if (!readEntry(vault, e)) issues.push(dir.name + '/' + name + ': missing or corrupt');
+        }
+        for (const name of files) if (/^v\d+\.txt$/.test(name)) issues.push(dir.name + '/' + name + ': orphan');
+      } catch (err) { issues.push(dir.name + ': ' + err.message); }
+    }
   }
+  return { checked, issues };
 }
 
 export function listVaultIndex(sessionId, dataDir = getDataDir()) {
@@ -190,50 +250,31 @@ export function listVaultIndex(sessionId, dataDir = getDataDir()) {
   return index.entries;
 }
 
-function findEntryAcrossSessions(sessionId, refId, dataDir = getDataDir()) {
-  const cleanRef = normalizeRefId(refId);
-  const primarySession = sanitizeSessionId(sessionId);
-  const primaryIndex = loadIndex(primarySession, dataDir);
-  const direct = primaryIndex.entries.find((e) => e.refId.toLowerCase() === cleanRef);
-  if (direct) {
-    return { sessionId: primarySession, entry: direct };
-  }
-
-  // Fallback: check other recent sessions in case session_id was omitted or rotated.
-  const sessionsRoot = path.join(dataDir, 'sessions');
-  if (!fs.existsSync(sessionsRoot)) return null;
-  const dirs = fs.readdirSync(sessionsRoot, { withFileTypes: true })
-    .filter((d) => d.isDirectory() && d.name !== primarySession)
-    .map((d) => ({ name: d.name, mtime: fs.statSync(path.join(sessionsRoot, d.name)).mtimeMs }))
-    .sort((a, b) => b.mtime - a.mtime)
-    .slice(0, 10);
-
-  for (const dir of dirs) {
-    const idx = loadIndex(dir.name, dataDir);
-    const hit = idx.entries.find((e) => e.refId.toLowerCase() === cleanRef);
-    if (hit) return { sessionId: dir.name, entry: hit };
-  }
-  return null;
-}
-
 export function recallFromVault(sessionId, refId, options = {}, dataDir = getDataDir()) {
-  const found = findEntryAcrossSessions(sessionId, refId, dataDir);
+  const entry = listVaultIndex(sessionId, dataDir).find(e => e.refId === normalizeRefId(refId));
+  const found = entry && { entry, sessionId: sanitizeSessionId(sessionId) };
   if (!found) {
     return {
       ok: false,
-      error: `Vault reference "${refId}" not found in session "${sanitizeSessionId(sessionId)}" or recent sessions.`,
+      error: `Vault reference "${refId}" not found in session "${sanitizeSessionId(sessionId)}".`,
     };
   }
 
-  const filePath = path.join(getVaultDir(found.sessionId, dataDir), `${found.entry.refId}.txt`);
-  if (!fs.existsSync(filePath)) {
-    return {
-      ok: false,
-      error: `Vault file for "${found.entry.refId}" is missing on disk.`,
-    };
+  const bytes = readEntry(getVaultDir(found.sessionId, dataDir), entry);
+  if (!bytes) return { ok: false, error: 'Vault file missing or corrupt: ' + entry.refId };
+  const raw = bytes.toString('utf8');
+  if (options.offset != null || options.length != null) {
+    const offset = options.offset ?? 0;
+    const length = options.length ?? options.maxChars ?? 16000;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > raw.length ||
+        !Number.isSafeInteger(length) || length < 1 || length > 48000 ||
+        options.query || options.startLine != null || options.endLine != null) {
+      return { ok: false, error: 'Use offset >= 0 and length 1..48000 without line or query filters.' };
+    }
+    const end = Math.min(raw.length, offset + length);
+    return { ...found, ok: true, mode: 'chars', offset, totalChars: raw.length,
+      nextOffset: end < raw.length ? end : null, truncated: end < raw.length, content: raw.slice(offset, end) };
   }
-
-  const raw = fs.readFileSync(filePath, 'utf8');
   const allLines = raw.split(/\r?\n/);
   const totalLines = allLines.length;
   const maxLines = Math.min(Math.max(Number(options.maxLines) || 120, 1), 400);
@@ -338,9 +379,9 @@ function scanSessionVault(sessionId, regex, limit, dataDir) {
 
   for (let eIdx = index.entries.length - 1; eIdx >= 0 && results.length < limit; eIdx--) {
     const entry = index.entries[eIdx];
-    const filePath = path.join(vaultDir, `${entry.refId}.txt`);
-    if (!fs.existsSync(filePath)) continue;
-    const raw = fs.readFileSync(filePath, 'utf8');
+    const bytes = readEntry(vaultDir, entry);
+    if (!bytes) continue;
+    const raw = bytes.toString('utf8');
     const lines = raw.split(/\r?\n/);
     const hits = [];
     for (let i = 0; i < lines.length; i++) {
@@ -363,6 +404,45 @@ function scanSessionVault(sessionId, regex, limit, dataDir) {
   return { results, searchedRefs: index.entries.length };
 }
 
+// Query-local inverted index. Memory scales with matching terms and documents,
+// not the entire vocabulary. Never retain raw files between queries.
+function rankedSearch(sessionId, query, limit, dataDir) {
+  const terms = text => text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+  const postings = new Map(terms(query).map(term => [term, new Map()]));
+  const entries = listVaultIndex(sessionId, dataDir);
+  const docs = [];
+  let total = 0;
+  for (const e of entries) {
+    const bytes = readEntry(getVaultDir(sessionId, dataDir), e);
+    if (!bytes) continue;
+    const doc = { sessionId, refId: e.refId, tool: e.tool, target: e.target, lines: e.lines,
+      hits: [], score: 0, size: 0 };
+    docs.push(doc);
+    const lines = bytes.toString('utf8').split(/\r?\n/);
+    for (const [i, line] of lines.entries()) {
+      let hit = false;
+      for (const term of terms(line)) {
+        doc.size++;
+        const list = postings.get(term);
+        if (!list) continue;
+        list.set(doc, (list.get(doc) || 0) + 1);
+        hit = true;
+      }
+      if (hit && doc.hits.length < 4) doc.hits.push({ line: i + 1, text: line.slice(0, 220) });
+    }
+    total += doc.size;
+  }
+  const avg = total / docs.length || 1;
+  for (const list of postings.values()) {
+    const idf = Math.log(1 + (docs.length - list.size + 0.5) / (list.size + 0.5));
+    for (const [doc, tf] of list) {
+      doc.score += idf * tf * 2.2 / (tf + 1.2 * (0.25 + 0.75 * doc.size / avg));
+    }
+  }
+  const results = docs.filter(d => d.score > 0).sort((a,b) => b.score - a.score).slice(0,limit);
+  return { ok: true, sessionId, query, results, searchedRefs: entries.length };
+}
+
 export function searchVault(sessionId, query, options = {}, dataDir = getDataDir()) {
   const queryStr = String(query || '').trim();
   if (!queryStr) {
@@ -373,11 +453,12 @@ export function searchVault(sessionId, query, options = {}, dataDir = getDataDir
   const cleanSession = sanitizeSessionId(sessionId);
   const limit = Math.min(Math.max(Number(options.limit) || 10, 1), 30);
 
+  if (options.mode === 'bm25') return rankedSearch(cleanSession, queryStr, limit, dataDir);
   const primary = scanSessionVault(cleanSession, regex, limit, dataDir);
   let results = primary.results;
   let searchedRefs = primary.searchedRefs;
 
-  if (results.length === 0 && options.crossSession !== false) {
+  if (results.length === 0 && options.crossSession === true) {
     const sessionsRoot = path.join(dataDir, 'sessions');
     if (fs.existsSync(sessionsRoot)) {
       const dirs = fs.readdirSync(sessionsRoot, { withFileTypes: true })
@@ -415,8 +496,14 @@ export function pruneExpiredVaultSessions(retentionDays = 14, dataDir = getDataD
       const fullPath = path.join(sessionsRoot, dirent.name);
       const stat = fs.statSync(fullPath);
       if (stat.mtimeMs < cutoffMs) {
-        fs.rmSync(fullPath, { recursive: true, force: true });
-        removed++;
+        try {
+          withLock(fullPath, () => {
+            if (fs.statSync(fullPath).mtimeMs < cutoffMs) {
+              fs.rmSync(fullPath, { recursive: true, force: true });
+              removed++;
+            }
+          }, 0);
+        } catch { /* busy or already removed */ }
       }
     }
   } catch {

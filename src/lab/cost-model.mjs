@@ -4,9 +4,7 @@
  * Models real prompt-caching economics:
  * - Frozen prefix turns pay cheap cache-read rates on previously cached history
  *   and cache-write rates only on newly appended delta tokens.
- * - Epoch-advancing / mutating turns invalidate the cached prefix and pay
- *   cache-write rates on the full post-prune history, faithfully exposing
- *   any over-pruning cache-invalidation penalty.
+ * - When available, credit the unchanged prefix up to the first changed message.
  */
 
 export const MODEL_PRICING = Object.freeze({
@@ -176,29 +174,18 @@ export function estimateTimelineCost(timeline, modelId = DEFAULT_MODEL_ID) {
         (baseRead * pricing.cacheReadPer1M + baseWrite * pricing.cacheWritePer1M) / 1_000_000;
     }
 
-    // 2. With LucidSieve (prefix frozen => cache hit; mutated => full cache rewrite)
-    let optimizedTurnUsd;
-    let cacheHit = false;
-    if (i === 0) {
-      cacheWriteTokens += afterTokens;
-      optimizedTurnUsd = (afterTokens * pricing.cacheWritePer1M) / 1_000_000;
-      cacheHit = false;
-    } else {
-      const prefixInvalidated = item.prefixMutated !== undefined ? Boolean(item.prefixMutated) : (epochAdvanced || prunedParts > 0);
-      if (!prefixInvalidated) {
-        const optRead = Math.min(prevAfterTokens, afterTokens);
-        const optWrite = Math.max(0, afterTokens - optRead);
-        cacheReadTokens += optRead;
-        cacheWriteTokens += optWrite;
-        optimizedTurnUsd =
-          (optRead * pricing.cacheReadPer1M + optWrite * pricing.cacheWritePer1M) / 1_000_000;
-        cacheHit = optRead > 0;
-      } else {
-        cacheWriteTokens += afterTokens;
-        optimizedTurnUsd = (afterTokens * pricing.cacheWritePer1M) / 1_000_000;
-        cacheHit = false;
-      }
-    }
+    // Legacy traces without a measured prefix retain the binary model.
+    const invalidated = item.prefixMutated ?? (epochAdvanced || prunedParts > 0);
+    const reusable = Number.isFinite(item.preservedPrefixTokens)
+      ? toNonNegativeTokens(item.preservedPrefixTokens)
+      : invalidated ? 0 : prevAfterTokens;
+    const optRead = Math.min(prevAfterTokens, afterTokens, reusable);
+    const optWrite = afterTokens - optRead;
+    cacheReadTokens += optRead;
+    cacheWriteTokens += optWrite;
+    const optimizedTurnUsd =
+      (optRead * pricing.cacheReadPer1M + optWrite * pricing.cacheWritePer1M) / 1_000_000;
+    const cacheHit = optRead > 0;
 
     totalBaselineUsd += baselineTurnUsd;
     totalOptimizedUsd += optimizedTurnUsd;

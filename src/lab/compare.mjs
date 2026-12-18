@@ -93,6 +93,9 @@ function extractConfigUsed(config = {}) {
     frontierLogChars: config.frontierLogChars,
     frontierNoiseClean: config.frontierNoiseClean,
     cacheRoiGate: config.cacheRoiGate,
+    costAwarePruning: config.costAwarePruning,
+    expectedTurns: config.expectedTurns,
+    rewriteMargin: config.rewriteMargin,
     minEpochSavingsRatio: config.minEpochSavingsRatio,
     pressureBypassRatio: config.pressureBypassRatio,
   };
@@ -153,7 +156,7 @@ function runPrunerArm({ id, label, sharedTranscript, rawBaselineTokens, config, 
       liveMessages.push(msg);
 
       const t0 = performance.now();
-      const res = pruneMessagesInPlace(sessionId, liveMessages, config, sandboxDir, { dryRun });
+      const res = pruneMessagesInPlace(sessionId, liveMessages, config, sandboxDir, { dryRun, modelID: modelId });
       const elapsedMs = Number((performance.now() - t0).toFixed(2));
       latencies.push(elapsedMs);
 
@@ -170,6 +173,8 @@ function runPrunerArm({ id, label, sharedTranscript, rawBaselineTokens, config, 
         cumulativeRawTokens,
         epochAdvanced,
         prefixMutated,
+        preservedPrefixTokens: res.preservedPrefixTokens,
+        costDecision: res.costDecision,
         prunedParts,
       });
     }

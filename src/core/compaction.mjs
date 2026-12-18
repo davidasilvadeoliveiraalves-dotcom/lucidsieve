@@ -1,3 +1,4 @@
+import { projectMemoryDir } from './config.mjs';
 import { loadLedger, saveLedger } from './ledger.mjs';
 import { adaptConfigForContextLimit, resolveContextLimit } from './tokens.mjs';
 import { listVaultIndex } from './vault.mjs';
@@ -29,7 +30,7 @@ function fitSectionItems(header, items, budget, keepNewest = true) {
   return lines.join('\n');
 }
 
-export function buildCompactionBlock(sessionId, config, dataDir) {
+export function buildCompactionBlock(sessionId, config, dataDir, directory) {
   const ledger = loadLedger(sessionId, dataDir);
   const lastLimit = Number(ledger.stats?.lastContextLimit);
   const effectiveConfig =
@@ -69,7 +70,11 @@ export function buildCompactionBlock(sessionId, config, dataDir) {
     ? `### Active Unresolved Errors\n${errorItems.join('\n')}`
     : '';
 
-  const pinItems = (ledger.pins || []).map((pin) => `- [${pin.category}] **${pin.key}**: ${pin.value}`);
+  const project = loadLedger('project', projectMemoryDir(dataDir, directory));
+  const pinItems = [
+    ...project.pins.map(p => ({ ...p, category: 'project/' + p.category })),
+    ...(ledger.pins || []),
+  ].map((pin) => `- [${pin.category}] **${pin.key}**: ${pin.value}`);
   const pinsText = pinItems.length > 0
     ? `### Pinned Decisions, Constraints & Invariants\n${pinItems.join('\n')}`
     : '';

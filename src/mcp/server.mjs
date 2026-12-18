@@ -12,14 +12,14 @@
  *  - lucidsieve_context_pulse : Compact telemetry on token savings, cache epochs, pins, and vault
  */
 
-import { getDataDir, loadConfig, resolveSessionId } from '../core/config.mjs';
+import { getDataDir, loadConfig, projectMemoryDir, resolveSessionId } from '../core/config.mjs';
 import { loadLedger, pinAnchor, unpinAnchor } from '../core/ledger.mjs';
 import { buildVaultStub, extractSignalSummary } from '../core/noise-trimmer.mjs';
 import { listVaultIndex, recallFromVault, searchVault, storeInVault } from '../core/vault.mjs';
 
 const SERVER_INFO = {
   name: 'lucidsieve',
-  version: '4.0.0',
+  version: '5.0.0',
 };
 
 const PROTOCOL_VERSION = '2024-11-05';
@@ -52,6 +52,8 @@ export const TOOLS = [
           type: 'string',
           description: 'Optional regex or substring filter to return only matching lines with surrounding context.',
         },
+        offset: { type: 'integer', minimum: 0, description: 'Zero-based UTF-16 offset for raw paging, without line or query filters.' },
+        length: { type: 'integer', minimum: 1, maximum: 48000, description: 'Raw page length in UTF-16 units.' },
         max_chars: {
           type: 'integer',
           description: 'Optional safety cap on returned characters (500 to 48000, default 16000).',
@@ -75,6 +77,7 @@ export const TOOLS = [
           type: 'string',
           description: 'Optional session ID. Omit to automatically use the active session.',
         },
+        mode: { type: 'string', enum: ['regex', 'bm25'], description: 'Use bm25 to rank results for a natural language query.' },
         limit: {
           type: 'integer',
           description: 'Maximum number of vault references to return (default 10, max 30).',
@@ -90,6 +93,7 @@ export const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        scope: { type: 'string', enum: ['session', 'project'], description: 'Defaults to session. Use project only for explicitly shared decisions.' },
         action: {
           type: 'string',
           enum: ['pin', 'unpin', 'list'],
@@ -192,7 +196,8 @@ function textResult(text, isError = false) {
 }
 
 export function handleToolCall(name, args = {}, dataDir = getDataDir()) {
-  const sessionId = resolveSessionId(args?.session_id, dataDir);
+  const projectPin = name === 'lucidsieve_anchor_pin' && args?.scope === 'project';
+  const sessionId = projectPin ? 'project' : resolveSessionId(args?.session_id, dataDir);
 
   if (name === 'lucidsieve_vault_recall') {
     const res = recallFromVault(
@@ -202,20 +207,26 @@ export function handleToolCall(name, args = {}, dataDir = getDataDir()) {
         startLine: args?.start_line,
         endLine: args?.end_line,
         query: args?.query,
+        offset: args?.offset,
+        length: args?.length,
         maxChars: args?.max_chars,
       },
       dataDir,
     );
     if (!res.ok) return textResult(`Error: ${res.error}`, true);
+    if (res.mode === 'chars') {
+      return textResult('[LucidSieve Recall #' + res.entry.refId + ' | session=' + sessionId +
+        ' | offset=' + res.offset + ' | next_offset=' + (res.nextOffset ?? 'end') + ']\n' + res.content);
+    }
     const metaHeader =
       res.mode === 'query'
-        ? `[LucidSieve Recall #${res.entry.refId} | ${res.entry.tool} ${res.entry.target || ''} | query="${res.query}" | ${res.matchCount} lines shown / ${res.totalLines} total]`
-        : `[LucidSieve Recall #${res.entry.refId} | ${res.entry.tool} ${res.entry.target || ''} | lines ${res.startLine}-${res.endLine} of ${res.totalLines}${res.truncated ? ' (more available)' : ''}]`;
+        ? `[LucidSieve Recall #${res.entry.refId} | ${res.entry.tool} ${res.entry.target || ''} | session=${sessionId} | query="${res.query}" | ${res.matchCount} lines shown / ${res.totalLines} total]`
+        : `[LucidSieve Recall #${res.entry.refId} | ${res.entry.tool} ${res.entry.target || ''} | session=${sessionId} | lines ${res.startLine}-${res.endLine} of ${res.totalLines}${res.truncated ? ' (more available)' : ''}]`;
     return textResult(`${metaHeader}\n${res.content}`);
   }
 
   if (name === 'lucidsieve_vault_search') {
-    const res = searchVault(sessionId, args?.query, { limit: args?.limit }, dataDir);
+    const res = searchVault(sessionId, args?.query, { limit: args?.limit, mode: args?.mode }, dataDir);
     if (!res.ok) return textResult(`Error: ${res.error}`, true);
     if (res.results.length === 0) {
       return textResult(
@@ -235,9 +246,10 @@ export function handleToolCall(name, args = {}, dataDir = getDataDir()) {
   }
 
   if (name === 'lucidsieve_anchor_pin') {
+    const memoryDir = projectPin ? projectMemoryDir(dataDir) : dataDir;
     const action = String(args?.action || 'pin').toLowerCase();
     if (action === 'list') {
-      const ledger = loadLedger(sessionId, dataDir);
+      const ledger = loadLedger(sessionId, memoryDir);
       if (ledger.pins.length === 0 && !ledger.objective) {
         return textResult(`No anchored pins yet for session "${sessionId}".`);
       }
@@ -249,14 +261,14 @@ export function handleToolCall(name, args = {}, dataDir = getDataDir()) {
       return textResult(lines.join('\n'));
     }
     if (action === 'unpin') {
-      const res = unpinAnchor(sessionId, { category: args?.category, key: args?.key }, dataDir);
+      const res = unpinAnchor(sessionId, { category: args?.category, key: args?.key }, memoryDir);
       if (!res.ok) return textResult(`Error: ${res.error}`, true);
       return textResult(`Unpinned ${res.removed} item(s) for key "${args.key}". Active pins: ${res.totalPins}.`);
     }
     const res = pinAnchor(
       sessionId,
       { category: args?.category || 'decision', key: args?.key, value: args?.value },
-      dataDir,
+      memoryDir,
     );
     if (!res.ok) return textResult(`Error: ${res.error}`, true);
     return textResult(

@@ -1,6 +1,6 @@
 {
   "name": "lucidsieve",
-  "version": "4.0.0",
+  "version": "5.0.0",
   "description": "Zero-dependency cache-stable context pruner, lossless disk vault, anti-amnesia compaction engine, and universal MCP + hook bridge for OpenCode, Gambiarra Infinite, Claude Code, Gemini CLI, Codex CLI & Cursor",
   "type": "module",
   "main": "./src/plugin/index.mjs",
@@ -17,6 +17,8 @@
   "scripts": {
     "test": "node --test tests/*.test.mjs",
     "lab": "node scripts/lab.mjs",
+    "lab:matrix": "node scripts/benchmark-matrix.mjs",
+    "lab:quality": "node scripts/benchmark-quality.mjs",
     "lab:versions": "node scripts/lab.mjs --versions",
     "lab:ui": "node scripts/lab.mjs --ui",
     "lab:shadow": "node scripts/lab.mjs --mode shadow",

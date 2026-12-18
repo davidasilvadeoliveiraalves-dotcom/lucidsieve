@@ -13,7 +13,7 @@
  *   node src/adapters/universal-hook.mjs --host gemini --event pre-compact
  */
 
-import { getDataDir, loadConfig, sanitizeSessionId, touchActiveSession } from '../core/config.mjs';
+import { getDataDir, loadConfig, projectSessionId, sanitizeSessionId, touchActiveSession } from '../core/config.mjs';
 import { buildCompactionBlock } from '../core/compaction.mjs';
 import { extractTargetPathFromArgs, recordToolObservation } from '../core/ledger.mjs';
 import { extractSignalSummary, isAlreadyDistilled } from '../core/noise-trimmer.mjs';
@@ -69,10 +69,10 @@ export function handleHookPayload(payload = {}, options = {}) {
   const config = options.config || loadConfig();
   const isDryRun = Boolean(config?.testMode?.enabled && config?.testMode?.dryRun);
 
-  const sessionId = sanitizeSessionId(
-    payload?.session_id || payload?.sessionID || payload?.sessionId || 'default',
-  );
   const directory = payload?.cwd || payload?.working_directory || process.cwd();
+  const sessionId = sanitizeSessionId(
+    payload?.session_id || payload?.sessionID || payload?.sessionId || projectSessionId(directory),
+  );
 
   if (event === 'post-tool') {
     const toolName = String(payload?.tool_name || payload?.tool || payload?.name || '').trim();
@@ -139,7 +139,7 @@ export function handleHookPayload(payload = {}, options = {}) {
 
   if (event === 'pre-compact') {
     touchActiveSession(sessionId, { directory }, dataDir);
-    const block = buildCompactionBlock(sessionId, config, dataDir);
+    const block = buildCompactionBlock(sessionId, config, dataDir, directory);
     const hookEventName = host === 'gemini' ? 'PreCompress' : 'PreCompact';
     const stdoutPayload = isDryRun
       ? null

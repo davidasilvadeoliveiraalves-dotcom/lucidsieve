@@ -1,3 +1,4 @@
+import { auditVault } from '../src/core/vault.mjs';
 import fs from 'fs';
 import path from 'path';
 import { getDataDir, loadConfig, PROJECT_ROOT } from '../src/core/config.mjs';
@@ -15,6 +16,10 @@ function main() {
   let healthy = true;
   console.log('=== LucidSieve Doctor ===\n');
 
+  const audit = auditVault();
+  console.log('[INFO] Vault checked:', audit.checked);
+  for (const issue of audit.issues) console.log('[WARN]', issue);
+  if (audit.issues.length) healthy = false;
   // 1. Verify project files
   healthy &= checkFileExists('Plugin Entry', path.join(PROJECT_ROOT, 'src', 'plugin', 'index.mjs'));
   healthy &= checkFileExists('MCP Server  ', path.join(PROJECT_ROOT, 'src', 'mcp', 'server.mjs'));

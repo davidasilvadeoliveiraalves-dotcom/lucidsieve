@@ -142,6 +142,8 @@ describe('LucidSieve Local MCP Server (stdio JSON-RPC 2.0)', () => {
 
       // 1. initialize
       assert.equal(responses[0].result.serverInfo.name, 'lucidsieve');
+      const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf8'));
+      assert.equal(responses[0].result.serverInfo.version, pkg.version);
       // 2. tools/list
       assert.equal(responses[1].result.tools.length, 6);
       // 3. anchor_pin

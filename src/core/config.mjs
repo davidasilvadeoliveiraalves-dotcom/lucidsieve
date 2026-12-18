@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -82,6 +83,9 @@ export const ACCELERATED_PRESET = Object.freeze({
 
 export const PERFORMANCE_PRESET = Object.freeze({
   profile: 'performance',
+  costAwarePruning: true,
+  expectedTurns: 10,
+  rewriteMargin: 1.15,
   hotTurns: 8,
   cacheEpochStep: 4,
   minEpochSavingsTokens: 6000,
@@ -238,6 +242,9 @@ export function getDataDir() {
 export function sanitizeSessionId(sessionId) {
   const raw = String(sessionId || 'default').trim();
   const safe = raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96);
+  if (raw && (safe !== raw || safe.endsWith('.') || /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i.test(safe))) {
+    return 'sid-' + createHash('sha256').update(raw).digest('hex');
+  }
   return safe || 'default';
 }
 
@@ -303,26 +310,21 @@ export function resolveSessionId(explicitSessionId, dataDir = getDataDir()) {
     const statePath = getGlobalStatePath(dataDir);
     if (fs.existsSync(statePath)) {
       const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-      if (state?.activeSessionId) return sanitizeSessionId(state.activeSessionId);
-      if (Array.isArray(state?.recentSessions) && state.recentSessions[0]?.id) {
-        return sanitizeSessionId(state.recentSessions[0].id);
-      }
-    }
-    const sessionsDir = path.join(dataDir, 'sessions');
-    if (fs.existsSync(sessionsDir)) {
-      const dirs = fs.readdirSync(sessionsDir, { withFileTypes: true })
-        .filter((d) => d.isDirectory())
-        .map((d) => {
-          const full = path.join(sessionsDir, d.name);
-          return { name: d.name, mtime: fs.statSync(full).mtimeMs };
-        })
-        .sort((a, b) => b.mtime - a.mtime);
-      if (dirs.length > 0) return dirs[0].name;
+      const recent = Array.isArray(state?.recentSessions) ? state.recentSessions : [];
+      const active = recent.find(e => e.id === state.activeSessionId);
+      if (active && !active.directory) return sanitizeSessionId(active.id);
+      const cwd = process.env.LUCIDSIEVE_PROJECT_ROOT || process.cwd();
+      const local = recent.find(e => e.directory && path.relative(e.directory, cwd) === '');
+      if (local) return sanitizeSessionId(local.id);
     }
   } catch {
     // Fallback below
   }
-  return 'default';
+  return projectSessionId();
+}
+
+export function projectSessionId(directory) {
+  return 'project-' + path.basename(projectMemoryDir(getDataDir(), directory));
 }
 
 export function matchesProtectedFile(filePath, patterns = DEFAULT_CONFIG.protectedFilePatterns) {
@@ -341,4 +343,10 @@ export function matchesProtectedFile(filePath, patterns = DEFAULT_CONFIG.protect
     }
   }
   return false;
+}
+
+// Keep curated project facts outside the expiring session store.
+export function projectMemoryDir(dataDir = getDataDir(), directory = process.cwd()) {
+  const root = path.resolve(process.env.LUCIDSIEVE_PROJECT_ROOT || directory || process.cwd());
+  return path.join(dataDir, 'projects', createHash('sha256').update(root).digest('hex'));
 }

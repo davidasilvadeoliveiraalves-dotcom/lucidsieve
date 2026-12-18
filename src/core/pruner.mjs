@@ -18,7 +18,7 @@ import {
   resolveCacheWritePenalty,
   resolveContextLimit,
 } from './tokens.mjs';
-import { flushVaultIndex, storeInVault } from './vault.mjs';
+import { storeInVault } from './vault.mjs';
 
 const RUNTIME_STATE_MAX = 256;
 const sessionRuntimeState = new Map();
@@ -374,6 +374,11 @@ function getReasoningEntriesFromPart(part) {
 
 function estimateReclaimableInRange(scan, messages, startIdx, endIdx, config, protectedToolsSet) {
   let reclaimable = 0;
+  let first = endIdx;
+  function include(index, amount) {
+    if (amount > 0) first = Math.min(first, index);
+    reclaimable += amount;
+  }
   const maxWriteInputChars = config.maxWriteInputChars || 1800;
   const rawReasoningLimit = config.maxOldReasoningChars;
   const maxOldReasoningChars =
@@ -391,22 +396,22 @@ function estimateReclaimableInRange(scan, messages, startIdx, endIdx, config, pr
       const latestSameIdx = scan.latestBySignature.get(rec.signature);
 
       if (!rec.meta.isError && latestSameIdx !== undefined && latestSameIdx > rec.mIdx && content.length > 200) {
-        reclaimable += Math.max(0, estimateTokens(content) - 35);
+        include(rec.mIdx, Math.max(0, estimateTokens(content) - 35));
       } else if (
         rec.target &&
         isReadLikeTool(rec.lowerTool) &&
         content.length > 350 &&
         isReadSuperseded(rec, scan)
       ) {
-        reclaimable += Math.max(0, estimateTokens(content) - 60);
+        include(rec.mIdx, Math.max(0, estimateTokens(content) - 60));
       } else if (
         rec.meta.isError &&
         content.length > 450 &&
         (scan.latestSuccessShellIdx > rec.mIdx || scan.latestWriteIdx > rec.mIdx)
       ) {
-        reclaimable += Math.max(0, estimateTokens(content) - 75);
+        include(rec.mIdx, Math.max(0, estimateTokens(content) - 75));
       } else if (content.length > config.maxOldToolOutputChars) {
-        reclaimable += Math.max(0, estimateTokens(content) - 90);
+        include(rec.mIdx, Math.max(0, estimateTokens(content) - 90));
       }
     }
 
@@ -419,7 +424,7 @@ function estimateReclaimableInRange(scan, messages, startIdx, endIdx, config, pr
           !isAlreadyDistilled(val) &&
           !isBootstrapText(val)
         ) {
-          reclaimable += Math.max(0, estimateTokens(val) - 70);
+          include(rec.mIdx, Math.max(0, estimateTokens(val) - 70));
         }
       }
     }
@@ -428,18 +433,27 @@ function estimateReclaimableInRange(scan, messages, startIdx, endIdx, config, pr
     if (getRole(messages[mIdx]) === 'user') continue;
     for (const part of getParts(messages[mIdx])) {
       if (part && typeof part === 'object' && typeof part.url === 'string' && part.url.startsWith('data:image/') && part.url.length > 16000) {
-        reclaimable += Math.max(0, Math.ceil(part.url.length / 6) - 30);
+        include(mIdx, Math.max(0, Math.ceil(part.url.length / 6) - 30));
       }
       if (maxOldReasoningChars > 0) {
         for (const rEntry of getReasoningEntriesFromPart(part)) {
           if (rEntry.value.length > maxOldReasoningChars && !isAlreadyDistilled(rEntry.value) && !isBootstrapText(rEntry.value)) {
-            reclaimable += Math.max(0, estimateTokens(rEntry.value) - 35);
+            include(mIdx, Math.max(0, estimateTokens(rEntry.value) - 35));
           }
         }
       }
     }
   }
-  return reclaimable;
+  return { reclaimable, first };
+}
+
+// Costs expressed in cache-read token equivalents. Savings include this turn.
+export function evaluateEpochCost(saved, affected, penalty, config = {}) {
+  const horizon = Number.isFinite(config.expectedTurns) ? Math.max(0, Math.floor(config.expectedTurns)) : 10;
+  const margin = Number.isFinite(config.rewriteMargin) ? Math.max(1, config.rewriteMargin) : 1.15;
+  const benefit = saved * (1 + horizon);
+  const rewrite = Math.max(0, affected - saved) * Math.max(0, penalty - 1);
+  return { saved, affected, horizon, margin, benefit, rewrite, profitable: benefit > rewrite * margin };
 }
 
 /**
@@ -472,7 +486,11 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
   const config = adaptConfigForContextLimit(rawConfig, contextLimit);
 
   const estimatedTokensBefore = estimateConversationTokens(messages);
-  const hotTurns = Math.max(2, Number(config.hotTurns) || 6);
+  const pressure = contextLimit > 0 ? estimatedTokensBefore / contextLimit : 0;
+  const adaptive = config.profile === 'adaptive';
+  const baseHot = Math.max(2, Number(config.hotTurns) || 6);
+  const hotTurns = !adaptive ? baseHot : pressure < 0.3 ? baseHot + 2 :
+    pressure < 0.5 ? baseHot : pressure < 0.7 ? Math.max(2, Math.ceil(baseHot / 2)) : 2;
   const cacheEpochStep = Math.max(1, Number(config.cacheEpochStep) || 4);
   const eligibleBoundary = Math.max(0, messages.length - hotTurns);
   const protectedToolsSet = new Set((config.protectedTools || []).map((t) => String(t).toLowerCase()));
@@ -499,16 +517,16 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
 
   const scan = collectToolScan(messages);
   let epochAdvanced = false;
+  let costDecision = null;
 
   if (eligibleBoundary > 0) {
     const turnsAhead = Math.max(0, eligibleBoundary - activeBoundary);
-    const pendingSavings = estimateReclaimableInRange(scan, messages, 0, eligibleBoundary, config, protectedToolsSet);
-    const pressureRatio = contextLimit > 0 ? estimatedTokensBefore / contextLimit : 0;
+    const { reclaimable: pendingSavings, first } = estimateReclaimableInRange(scan, messages, 0, eligibleBoundary, config, protectedToolsSet);
     const cachedPrefixTokens = estimateConversationTokens(
       messages.slice(0, Math.max(0, frontierStartIdx)),
     );
 
-    const pressureBypass = pressureRatio >= (config.pressureBypassRatio ?? 0.45);
+    const pressureBypass = pressure >= (adaptive ? 0.7 : (config.pressureBypassRatio ?? 0.45));
     const bigChunk = pendingSavings >= (config.minEpochSavingsTokens || 6000);
     const penalty = resolveCacheWritePenalty(modelId);
     const baseRatio = config.minEpochSavingsRatio ?? 0.28;
@@ -519,7 +537,13 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
       cachedPrefixTokens < 3000 ||
       pendingSavings >= roiThreshold;
 
-    if (pendingSavings > 0 && (pressureBypass || (roiPassed && (bigChunk || turnsAhead >= cacheEpochStep)))) {
+    const affected = estimateConversationTokens(messages.slice(first, prevTransformedCount));
+    const estimate = evaluateEpochCost(pendingSavings, affected, penalty, config);
+    const gate = config.costAwarePruning === true || config.profile === 'adaptive';
+    const due = bigChunk || turnsAhead >= cacheEpochStep;
+    const allowed = gate ? estimate.profitable : roiPassed;
+    costDecision = { ...estimate, gate, pressureBypass, due, first, penalty };
+    if (pendingSavings > 0 && (pressureBypass || (allowed && due))) {
       activeBoundary = eligibleBoundary;
       epochAdvanced = true;
     }
@@ -530,7 +554,6 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
   let prefixMutated = false;
   let tokensSaved = 0;
   let dryRefSeq = 1;
-  let vaultTouched = false;
   const details = [];
   const frontierHandledParts = new Set();
 
@@ -538,8 +561,7 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
     if (dryRun) {
       return { refId: `dry-${String(dryRefSeq++).padStart(3, '0')}` };
     }
-    vaultTouched = true;
-    return storeInVault(sessionId, payload, dataDir, { deferIndexWrite: true });
+    return storeInVault(sessionId, payload, dataDir);
   };
 
   // Strictly freeze the cached prefix [0, activeBoundary) on non-epoch turns
@@ -1007,10 +1029,9 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
     }
   }
 
-  if (!dryRun && vaultTouched) {
-    flushVaultIndex(sessionId, dataDir);
-  }
-
+  // Only complete messages preceding the earliest edit count as reusable.
+  const firstEdit = details.reduce((n, d) => Math.min(n, d.mIdx), messages.length);
+  const preservedPrefixTokens = firstEdit === messages.length ? estimatedTokensBefore : estimateConversationTokens(messages.slice(0, firstEdit));
   const estimatedTokensAfter = dryRun
     ? Math.max(0, estimatedTokensBefore - tokensSaved)
     : estimateConversationTokens(messages);
@@ -1033,6 +1054,8 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
   return {
     mutated: !dryRun && prunedParts > 0,
     prefixMutated,
+    preservedPrefixTokens,
+    costDecision,
     dryRun,
     prunedParts,
     frontierPrunedParts,

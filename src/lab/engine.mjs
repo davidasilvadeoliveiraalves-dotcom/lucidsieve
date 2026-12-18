@@ -174,6 +174,8 @@ async function execFullLifecycle(sandboxDir, options = {}) {
         activeBoundary: lastTrace.activeBoundary ?? 0,
         epochAdvanced: Boolean(lastTrace.epochAdvanced),
         prefixMutated,
+        preservedPrefixTokens: lastTrace.preservedPrefixTokens,
+        costDecision: lastTrace.costDecision,
         prunedParts: lastTrace.prunedParts ?? 0,
         durationMs,
       });
@@ -326,6 +328,8 @@ async function execCacheStability(sandboxDir, options = {}) {
       activeBoundary: res.activeBoundary,
       epochAdvanced: res.epochAdvanced,
       prefixMutated: Boolean(res.prefixMutated),
+      preservedPrefixTokens: res.preservedPrefixTokens,
+      costDecision: res.costDecision,
       prunedParts: res.prunedParts,
       durationMs,
     });
@@ -655,6 +659,8 @@ async function execWriteAndHotTrim(sandboxDir, options = {}) {
       activeBoundary: res.activeBoundary,
       epochAdvanced: res.epochAdvanced,
       prefixMutated: Boolean(res.prefixMutated),
+      preservedPrefixTokens: res.preservedPrefixTokens,
+      costDecision: res.costDecision,
       prunedParts: res.prunedParts,
       durationMs,
     });
@@ -841,6 +847,8 @@ async function execCustomStress(sandboxDir, options = {}) {
       activeBoundary: res.activeBoundary,
       epochAdvanced: res.epochAdvanced,
       prefixMutated: Boolean(res.prefixMutated),
+      preservedPrefixTokens: res.preservedPrefixTokens,
+      costDecision: res.costDecision,
       prunedParts: res.prunedParts,
       durationMs: ms,
     });
@@ -1040,6 +1048,9 @@ const SAFE_TUNING_SPECS = new Map([
   ['maxOldReasoningChars', { type: 'number', min: 0, max: 200000 }],
   ['frontierLogChars', { type: 'number', min: 0, max: 200000 }],
   ['frontierNoiseClean', { type: 'boolean' }],
+  ['costAwarePruning', { type: 'boolean' }],
+  ['expectedTurns', { type: 'number', min: 0, max: 1000 }],
+  ['rewriteMargin', { type: 'number', min: 1, max: 10 }],
   ['cacheRoiGate', { type: 'boolean' }],
   ['adaptiveSmallWindow', { type: 'boolean' }],
   ['minEpochSavingsRatio', { type: 'number', min: 0, max: 1 }],

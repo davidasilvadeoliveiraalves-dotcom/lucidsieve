@@ -1,6 +1,35 @@
 # Changelog
 
-Todas as evoluções principais do LucidSieve e seus perfis simuláveis via `npm run lab:versions`.
+## v5.0.0
+
+### Vault e recuperação de contexto
+
+- As gravações passam a usar exclusão por sessão, reserva exclusiva de referências, publicação atômica do índice e retomada de snapshots pendentes válidos. A limpeza por retenção respeita a trava do escritor.
+- A leitura verifica SHA-256. O reenvio de um conteúdo idêntico repara o arquivo ausente ou corrompido. Um índice inválido interrompe a gravação para evitar perda de referências.
+- `npm run doctor` detecta travas, referências sem arquivo, corrupção, arquivos de referência órfãos e índices pendentes.
+- `lucidsieve_vault_recall` informa a sessão de origem e permite paginar linhas gigantes com `offset`, `length` e `next_offset`. `lucidsieve_vault_search` aceita `mode="bm25"` para ordenar resultados por relevância dentro da sessão.
+- `LUCIDSIEVE_BLOCKS=1` ativa deduplicação incremental em blocos de 16 KiB para novos conteúdos de pelo menos 32 KiB. Cada sessão mantém seus próprios blocos.
+
+### Poda e memória de projeto
+
+- A configuração distribuída do perfil `performance` ativa `costAwarePruning`. A decisão considera o sufixo afetado, a relação de preços entre escrita e leitura, o horizonte `expectedTurns` e a margem `rewriteMargin`. A pressão de contexto pode antecipar a poda.
+- O perfil opcional `adaptive` ajusta a quantidade de mensagens protegidas conforme a ocupação da janela.
+- `lucidsieve_anchor_pin` aceita `scope="project"` para compartilhar decisões entre sessões do mesmo projeto. Esses pins ficam fora da expiração automática das sessões e participam do orçamento de compactação. `LUCIDSIEVE_PROJECT_ROOT` define uma raiz comum para os clientes.
+
+### Laboratório e validação
+
+- O simulador credita mensagens preservadas antes da primeira edição. Traces antigos sem essa informação continuam usando a estimativa binária. Os traces novos registram o prefixo preservado e os parâmetros da decisão.
+- `npm run lab:matrix` compara 9, 18, 36 e 72 turnos com as regras antiga e nova, incluindo o perfil adaptativo e os dois modelos de cache.
+- `npm run lab:quality` verifica retenção de objetivo e restrição em cinco blocos de compactação e recuperação exata de um arquivo em 100 mensagens. Um adaptador externo é opcional para avaliar respostas de um agente.
+- A suíte passa de 61 para 75 testes. A cobertura inclui gravações concorrentes entre processos, reparação, isolamento, paginação, blocos, busca, pins e custo. A inicialização MCP verifica a versão contra `package.json`.
+
+### Compatibilidade e migração
+
+- A recuperação por referência fica restrita à sessão resolvida. A busca regex entre sessões requer `crossSession: true` na API Node. No MCP, informe `session_id` para consultar outra sessão.
+- Sessões sem ID usam o projeto como referência. Para dados antigos, informe `default` ou o nome da pasta normalizada anterior. IDs que exigiam substituição, truncamento ou nomes reservados agora usam hash.
+- As gravações do Vault passam a persistir imediatamente. `flushVaultIndex` permanece disponível por compatibilidade. Uma trava residual após interrupção abrupta exige verificar se há escritores ativos antes de removê-la.
+- Atualize todos os clientes antes de ativar blocos, pois versões anteriores não leem esse formato. O formato de texto continua sendo o padrão. Faça backup dos dados e da configuração antes de migrar.
+- Configurações antigas podem ativar a nova política com `costAwarePruning: true`. O perfil `adaptive` sempre usa a decisão econômica.
 
 ## [v4.0.0] — Suporte Universal Multi-Agente (Gemini, Codex, Cursor, Claude & OpenCode)
 - **Ponte universal de hooks (`src/adapters/universal-hook.mjs`):** integração nativa para **Claude Code** (`PostToolUse` + `PreCompact`) e **Gemini CLI** (`AfterTool` + `PreCompress`) gravando no Lossless Vault e injetando `<lucidsieve-anchor-ledger>` na compactação.
