@@ -1,6 +1,12 @@
 import path from 'path';
 import { matchesProtectedFile, sanitizeSessionId } from './config.mjs';
-import { extractAllTargetPathsFromArgs, extractTargetPathFromArgs, loadLedger, saveLedger } from './ledger.mjs';
+import {
+  commandKey,
+  extractAllTargetPathsFromArgs,
+  extractTargetPathFromArgs,
+  loadLedger,
+  updateLedgerStats,
+} from './ledger.mjs';
 import {
   buildDedupStub,
   buildHotTrimStub,
@@ -8,7 +14,9 @@ import {
   buildVaultStub,
   buildWriteInputStub,
   collapseDuplicateLines,
+  extractExitCode,
   extractSignalSummary,
+  firstFailureLine,
   isAlreadyDistilled,
 } from './noise-trimmer.mjs';
 import {
@@ -18,6 +26,7 @@ import {
   resolveCacheWritePenalty,
   resolveContextLimit,
 } from './tokens.mjs';
+import { adaptiveWindow, evaluateEpochCost, selectAdaptiveEpoch } from './epoch-cost.mjs';
 import { storeInVault } from './vault.mjs';
 
 const RUNTIME_STATE_MAX = 256;
@@ -65,15 +74,17 @@ function isBootstrapText(text) {
 }
 
 function normalizeArgsKey(tool, args) {
+  if (tool === 'unknown' || !args) return null;
   try {
-    if (!args || typeof args !== 'object') return `${tool}::${String(args ?? '')}`;
-    const sorted = {};
-    for (const k of Object.keys(args).sort()) {
+    const keys = Object.keys(args);
+    if (!keys.length) return null;
+    const sorted = Object.create(null);
+    for (const k of keys.sort()) {
       sorted[k] = args[k];
     }
     return `${tool}::${JSON.stringify(sorted)}`;
   } catch {
-    return `${tool}::unserializable`;
+    return null;
   }
 }
 
@@ -136,7 +147,7 @@ function inspectToolPart(part) {
         : part.input && typeof part.input === 'object'
           ? part.input
           : null;
-    const isError = Boolean(part.isError || part.state === 'error');
+    const isError = Boolean(part.isError || part.is_error || part.state === 'error');
     if (typeof part.output === 'string' && part.output.length > 0) {
       return {
         tool: toolName,
@@ -282,10 +293,8 @@ function collectToolScan(messages) {
   const occurrences = [];
   const latestBySignature = new Map();
   const latestFileWriteIdx = new Map();
-  const latestFileReadIdx = new Map();
+  const latestSuccessByCommand = new Map();
   const fileReadsByPath = new Map();
-  let latestSuccessShellIdx = -1;
-  let latestWriteIdx = -1;
 
   for (let mIdx = 0; mIdx < messages.length; mIdx++) {
     const parts = getParts(messages[mIdx]);
@@ -295,6 +304,12 @@ function collectToolScan(messages) {
       const lowerTool = meta.tool.toLowerCase();
       const target = extractTargetPathFromArgs(meta.args);
       const signature = normalizeArgsKey(lowerTool, meta.args);
+      const shell = isShellLikeTool(lowerTool);
+      const check = shell ? commandKey(meta.args) : null;
+      const exitCode = extractExitCode(parts[pIdx].state) ?? extractExitCode(parts[pIdx]);
+      if (shell && !meta.isError) {
+        meta.isError = exitCode != null ? exitCode !== 0 : Boolean(firstFailureLine(meta.getContent()));
+      }
       const readRange = isReadLikeTool(lowerTool) ? extractReadRange(meta.args) : null;
 
       const record = {
@@ -305,18 +320,18 @@ function collectToolScan(messages) {
         lowerTool,
         target,
         signature,
+        check,
+        exitCode,
         readRange,
       };
       occurrences.push(record);
-      latestBySignature.set(signature, mIdx);
+      if (signature) latestBySignature.set(signature, record);
 
       if (target && isWriteLikeTool(lowerTool)) {
         latestFileWriteIdx.set(target.toLowerCase(), mIdx);
-        latestWriteIdx = mIdx;
       }
       if (target && isReadLikeTool(lowerTool)) {
         const key = target.toLowerCase();
-        latestFileReadIdx.set(key, mIdx);
         let list = fileReadsByPath.get(key);
         if (!list) {
           list = [];
@@ -324,8 +339,8 @@ function collectToolScan(messages) {
         }
         list.push({ mIdx, range: readRange });
       }
-      if (isShellLikeTool(lowerTool) && !meta.isError) {
-        latestSuccessShellIdx = mIdx;
+      if (check && !meta.isError && !isAlreadyDistilled(meta.getContent())) {
+        latestSuccessByCommand.set(check, mIdx);
       }
     }
   }
@@ -334,11 +349,19 @@ function collectToolScan(messages) {
     occurrences,
     latestBySignature,
     latestFileWriteIdx,
-    latestFileReadIdx,
     fileReadsByPath,
-    latestSuccessShellIdx,
-    latestWriteIdx,
+    latestSuccessByCommand,
   };
+}
+
+function isDuplicate(rec, scan, content) {
+  if (rec.meta.isError || content.length <= 200 || !rec.signature) return false;
+  const latest = scan.latestBySignature.get(rec.signature);
+  return latest.mIdx > rec.mIdx && !latest.meta.isError && latest.meta.getContent() === content;
+}
+
+function isResolvedError(rec, scan, content) {
+  return rec.meta.isError && content.length > 450 && scan.latestSuccessByCommand.get(rec.check) > rec.mIdx;
 }
 
 function isProtectedRecord(record, config, protectedToolsSet) {
@@ -372,11 +395,34 @@ function getReasoningEntriesFromPart(part) {
   return entries;
 }
 
-function estimateReclaimableInRange(scan, messages, startIdx, endIdx, config, protectedToolsSet) {
+function outputRule(rec, scan, content, config) {
+  if (isDuplicate(rec, scan, content)) return 'dedup';
+  if (content.length > 350 && isReadSuperseded(rec, scan)) return 'superseded-read';
+  if (isResolvedError(rec, scan, content)) return 'resolved-error';
+  return content.length > config.maxOldToolOutputChars ? 'oversized-output' : null;
+}
+
+function outputStub(rec, content, rule, refId) {
+  const tool = rec.meta.tool;
+  const target = rec.target;
+  if (rule === 'dedup') return buildDedupStub({ tool, target, latestRefId: refId });
+  const reason = rule === 'superseded-read' ? 'superseded' : rule === 'resolved-error' ? rule : 'archived';
+  return buildVaultStub({
+    refId, tool, target, content, reason, isError: rec.meta.isError,
+    exitCode: rule === 'oversized-output' ? rec.exitCode : undefined,
+  });
+}
+
+// Keep the fixed 5.1 estimates for comparisons with the non-adaptive profiles.
+const LEGACY_STUB_TOKENS = { dedup: 35, 'superseded-read': 60, 'resolved-error': 75, 'oversized-output': 90 };
+
+function estimateReclaimableInRange(scan, messages, startIdx, endIdx, config, protectedToolsSet, adaptiveGate) {
+  const savings = adaptiveGate ? new Float64Array(endIdx) : null;
   let reclaimable = 0;
   let first = endIdx;
   function include(index, amount) {
     if (amount > 0) first = Math.min(first, index);
+    if (savings) savings[index] += amount;
     reclaimable += amount;
   }
   const maxWriteInputChars = config.maxWriteInputChars || 1800;
@@ -393,25 +439,15 @@ function estimateReclaimableInRange(scan, messages, startIdx, endIdx, config, pr
 
     const content = rec.meta.getContent();
     if (content && !isAlreadyDistilled(content)) {
-      const latestSameIdx = scan.latestBySignature.get(rec.signature);
-
-      if (!rec.meta.isError && latestSameIdx !== undefined && latestSameIdx > rec.mIdx && content.length > 200) {
-        include(rec.mIdx, Math.max(0, estimateTokens(content) - 35));
-      } else if (
-        rec.target &&
-        isReadLikeTool(rec.lowerTool) &&
-        content.length > 350 &&
-        isReadSuperseded(rec, scan)
-      ) {
-        include(rec.mIdx, Math.max(0, estimateTokens(content) - 60));
-      } else if (
-        rec.meta.isError &&
-        content.length > 450 &&
-        (scan.latestSuccessShellIdx > rec.mIdx || scan.latestWriteIdx > rec.mIdx)
-      ) {
-        include(rec.mIdx, Math.max(0, estimateTokens(content) - 75));
-      } else if (content.length > config.maxOldToolOutputChars) {
-        include(rec.mIdx, Math.max(0, estimateTokens(content) - 90));
+      const rule = outputRule(rec, scan, content, config);
+      if (rule) {
+        let stubTokens = LEGACY_STUB_TOKENS[rule];
+        if (adaptiveGate) {
+          const needsRef = rule !== 'dedup' || content.length > config.maxOldToolOutputChars;
+          const stub = outputStub(rec, content, rule, needsRef ? 'v000' : null);
+          stubTokens = stub.length < content.length ? estimateTokens(stub) : Infinity;
+        }
+        include(rec.mIdx, Math.max(0, estimateTokens(content) - stubTokens));
       }
     }
 
@@ -444,21 +480,14 @@ function estimateReclaimableInRange(scan, messages, startIdx, endIdx, config, pr
       }
     }
   }
-  return { reclaimable, first };
+  return { reclaimable, first, savings };
 }
 
-// Costs expressed in cache-read token equivalents. Savings include this turn.
-export function evaluateEpochCost(saved, affected, penalty, config = {}) {
-  const horizon = Number.isFinite(config.expectedTurns) ? Math.max(0, Math.floor(config.expectedTurns)) : 10;
-  const margin = Number.isFinite(config.rewriteMargin) ? Math.max(1, config.rewriteMargin) : 1.15;
-  const benefit = saved * (1 + horizon);
-  const rewrite = Math.max(0, affected - saved) * Math.max(0, penalty - 1);
-  return { saved, affected, horizon, margin, benefit, rewrite, profitable: benefit > rewrite * margin };
-}
+export { evaluateEpochCost };
 
 /**
  * Applies cache-stable epoch pruning strictly in-place on `messages` (or simulates without mutating when `dryRun: true`).
- * Never alters user messages, bootstrap blocks, protected tools/files, or the Hot Window.
+ * Keeps user messages and protected records intact. New noisy logs can be trimmed before caching.
  */
 export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, options = {}) {
   const dryRun = Boolean(options?.dryRun);
@@ -487,10 +516,11 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
 
   const estimatedTokensBefore = estimateConversationTokens(messages);
   const pressure = contextLimit > 0 ? estimatedTokensBefore / contextLimit : 0;
-  const adaptive = config.profile === 'adaptive';
-  const baseHot = Math.max(2, Number(config.hotTurns) || 6);
-  const hotTurns = !adaptive ? baseHot : pressure < 0.3 ? baseHot + 2 :
-    pressure < 0.5 ? baseHot : pressure < 0.7 ? Math.max(2, Math.ceil(baseHot / 2)) : 2;
+  const adaptive = config.profile === 'adaptive' && !(config.testMode?.enabled && config.testMode.preset === 'accelerated');
+  const adaptiveGate = adaptive && config.costAwarePruning !== false;
+  const baseHot = Math.max(2, Math.floor(Number(config.hotTurns) || 6));
+  const window = adaptive ? adaptiveWindow(config, pressure, baseHot) : null;
+  const hotTurns = window?.hotTurns ?? baseHot;
   const cacheEpochStep = Math.max(1, Number(config.cacheEpochStep) || 4);
   const eligibleBoundary = Math.max(0, messages.length - hotTurns);
   const protectedToolsSet = new Set((config.protectedTools || []).map((t) => String(t).toLowerCase()));
@@ -504,49 +534,55 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
   }
 
   const runtimeKey = `${path.resolve(dataDir || '.')}::${sanitizeSessionId(sessionId)}`;
-  let prevTransformedCount = dryRun
-    ? Number(ledger.stats.lastTransformedCount) || 0
-    : getRuntimeState(runtimeKey)?.lastTransformedCount ?? (Number(ledger.stats.lastTransformedCount) || 0);
-  if (prevTransformedCount > messages.length) {
-    prevTransformedCount = 0;
-  }
-  const frontierStartIdx =
-    prevTransformedCount > 0 && prevTransformedCount < messages.length
-      ? Math.max(activeBoundary, prevTransformedCount)
-      : messages.length - 1;
+  const runtime = getRuntimeState(runtimeKey);
+  const hasRuntime = runtime?.compactionsRecorded === ledger.stats.compactionsRecorded;
+  let prevTransformedCount = hasRuntime && (adaptive || !dryRun)
+    ? runtime.lastTransformedCount : Number(ledger.stats.lastTransformedCount) || 0;
+  if (prevTransformedCount > messages.length) prevTransformedCount = 0;
+  // A first call can be a resumed session. Only assume the newest message is uncached.
+  const frontierStartIdx = prevTransformedCount > 0 && (adaptive || prevTransformedCount < messages.length)
+    ? Math.max(activeBoundary, prevTransformedCount) : messages.length - 1;
 
   const scan = collectToolScan(messages);
   let epochAdvanced = false;
   let costDecision = null;
+  let epochStart = 0;
 
   if (eligibleBoundary > 0) {
     const turnsAhead = Math.max(0, eligibleBoundary - activeBoundary);
-    const { reclaimable: pendingSavings, first } = estimateReclaimableInRange(scan, messages, 0, eligibleBoundary, config, protectedToolsSet);
-    const cachedPrefixTokens = estimateConversationTokens(
-      messages.slice(0, Math.max(0, frontierStartIdx)),
+    const { reclaimable: pendingSavings, first, savings } = estimateReclaimableInRange(
+      scan, messages, 0, eligibleBoundary, config, protectedToolsSet, adaptiveGate,
     );
-
-    const pressureBypass = pressure >= (adaptive ? 0.7 : (config.pressureBypassRatio ?? 0.45));
-    const bigChunk = pendingSavings >= (config.minEpochSavingsTokens || 6000);
     const penalty = resolveCacheWritePenalty(modelId);
-    const baseRatio = config.minEpochSavingsRatio ?? 0.28;
-    const effectiveRoiRatio = Math.max(0.10, Math.min(baseRatio, baseRatio * (penalty / 12.5)));
-    const roiThreshold = Math.round(cachedPrefixTokens * effectiveRoiRatio);
-    const roiPassed =
-      config.cacheRoiGate === false ||
-      cachedPrefixTokens < 3000 ||
-      pendingSavings >= roiThreshold;
-
-    const affected = estimateConversationTokens(messages.slice(first, prevTransformedCount));
-    const estimate = evaluateEpochCost(pendingSavings, affected, penalty, config);
-    const gate = config.costAwarePruning === true || config.profile === 'adaptive';
-    const due = bigChunk || turnsAhead >= cacheEpochStep;
-    const allowed = gate ? estimate.profitable : roiPassed;
-    costDecision = { ...estimate, gate, pressureBypass, due, first, penalty };
-    if (pendingSavings > 0 && (pressureBypass || (allowed && due))) {
-      activeBoundary = eligibleBoundary;
-      epochAdvanced = true;
+    if (adaptiveGate && pendingSavings > 0) {
+      let recallTokens = 0;
+      for (const rec of scan.occurrences) {
+        if (rec.mIdx >= eligibleBoundary && rec.lowerTool === 'lucidsieve_vault_recall' && !rec.meta.isError) {
+          recallTokens += estimateTokens(rec.meta.getContent());
+        }
+      }
+      costDecision = selectAdaptiveEpoch({
+        messages, savings, cachedCount: frontierStartIdx, penalty, config, window,
+        contextLimit, tokensBefore: estimatedTokensBefore, recallTokens, turnsAhead,
+      });
+      epochStart = costDecision.first;
+      epochAdvanced = costDecision.pressureBypass || (costDecision.due && costDecision.profitable);
+    } else if (!adaptiveGate) {
+      const cachedPrefixTokens = estimateConversationTokens(messages.slice(0, frontierStartIdx));
+      const pressureBypass = window?.pressureBypass ?? (pressure >= (config.pressureBypassRatio ?? 0.45));
+      const baseRatio = config.minEpochSavingsRatio ?? 0.28;
+      const effectiveRoiRatio = Math.max(0.10, Math.min(baseRatio, baseRatio * (penalty / 12.5)));
+      const roiThreshold = Math.round(cachedPrefixTokens * effectiveRoiRatio);
+      const roiPassed = config.cacheRoiGate === false || cachedPrefixTokens < 3000 || pendingSavings >= roiThreshold;
+      const affected = estimateConversationTokens(messages.slice(first, prevTransformedCount));
+      const estimate = evaluateEpochCost(pendingSavings, affected, penalty, config);
+      const gate = config.costAwarePruning === true;
+      const due = pendingSavings >= (config.minEpochSavingsTokens || 6000) || turnsAhead >= cacheEpochStep;
+      const allowed = gate ? estimate.profitable : roiPassed;
+      costDecision = { ...estimate, gate, pressureBypass, due, first, penalty };
+      epochAdvanced = pendingSavings > 0 && (pressureBypass || (allowed && due));
     }
+    if (epochAdvanced) activeBoundary = eligibleBoundary;
   }
 
   let prunedParts = 0;
@@ -567,7 +603,7 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
   // Strictly freeze the cached prefix [0, activeBoundary) on non-epoch turns
   if (epochAdvanced && activeBoundary > 0) {
     for (const rec of scan.occurrences) {
-      if (rec.mIdx >= activeBoundary) continue;
+      if (rec.mIdx < epochStart || rec.mIdx >= activeBoundary) continue;
       const role = getRole(messages[rec.mIdx]);
       if (role === 'user') continue;
       if (isProtectedRecord(rec, config, protectedToolsSet)) continue;
@@ -575,96 +611,18 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
       const content = rec.meta.getContent();
       if (content && !isAlreadyDistilled(content)) {
         const beforeTokens = estimateTokens(content);
-        let replacement = null;
-        let rule = null;
+        const rule = outputRule(rec, scan, content, config);
         let vaultRefId = null;
-
-        // Rule 1: Exact duplicate non-error tool call already superseded by a newer identical call
-        // (Old error calls fall through to Rule 3 so the resolved error headline is preserved.)
-        const latestSameIdx = scan.latestBySignature.get(rec.signature);
-        if (!rec.meta.isError && latestSameIdx !== undefined && latestSameIdx > rec.mIdx && content.length > 200) {
-          if (content.length > config.maxOldToolOutputChars) {
-            const entry = maybeVault({
-              tool: rec.meta.tool,
-              target: rec.target,
-              summary: extractSignalSummary(rec.meta.tool, content, rec.target),
-              content,
-            });
-            vaultRefId = entry.refId;
-          }
-          replacement = buildDedupStub({
-            tool: rec.meta.tool,
-            target: rec.target,
-            latestRefId: vaultRefId,
-          });
-          rule = 'dedup';
-        }
-
-        // Rule 2: Superseded file read (later write/edit OR overlapping/full re-read; disjoint line slices spared)
-        if (!replacement && rec.target && isReadLikeTool(rec.lowerTool) && content.length > 350) {
-          if (isReadSuperseded(rec, scan)) {
-            const entry = maybeVault({
-              tool: rec.meta.tool,
-              target: rec.target,
-              summary: extractSignalSummary(rec.meta.tool, content, rec.target),
-              content,
-            });
-            vaultRefId = entry.refId;
-            replacement = buildVaultStub({
-              refId: entry.refId,
-              tool: rec.meta.tool,
-              target: rec.target,
-              content,
-              reason: 'superseded',
-            });
-            rule = 'superseded-read';
-          }
-        }
-
-        // Rule 3: Resolved old error output (subsequent edit or passing shell command occurred)
-        if (
-          !replacement &&
-          rec.meta.isError &&
-          content.length > 450 &&
-          (scan.latestSuccessShellIdx > rec.mIdx || scan.latestWriteIdx > rec.mIdx)
-        ) {
+        if (rule && (rule !== 'dedup' || content.length > config.maxOldToolOutputChars)) {
           const entry = maybeVault({
             tool: rec.meta.tool,
             target: rec.target,
-            summary: extractSignalSummary(rec.meta.tool, content, rec.target),
+            summary: extractSignalSummary(rec.meta.tool, content, rec.target, rec.exitCode),
             content,
           });
           vaultRefId = entry.refId;
-          replacement = buildVaultStub({
-            refId: entry.refId,
-            tool: rec.meta.tool,
-            target: rec.target,
-            content,
-            reason: 'resolved-error',
-            isError: true,
-          });
-          rule = 'resolved-error';
         }
-
-        // Rule 4: Oversized old tool output outside Hot Window
-        if (!replacement && content.length > config.maxOldToolOutputChars) {
-          const entry = maybeVault({
-            tool: rec.meta.tool,
-            target: rec.target,
-            summary: extractSignalSummary(rec.meta.tool, content, rec.target),
-            content,
-          });
-          vaultRefId = entry.refId;
-          replacement = buildVaultStub({
-            refId: entry.refId,
-            tool: rec.meta.tool,
-            target: rec.target,
-            content,
-            reason: 'archived',
-            isError: rec.meta.isError,
-          });
-          rule = 'oversized-output';
-        }
+        const replacement = rule && outputStub(rec, content, rule, vaultRefId);
 
         if (replacement && replacement.length < content.length) {
           if (!dryRun) {
@@ -766,7 +724,7 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
         ? 1200
         : Number(rawReasoningLimit);
 
-    for (let mIdx = 0; mIdx < activeBoundary; mIdx++) {
+    for (let mIdx = epochStart; mIdx < activeBoundary; mIdx++) {
       if (getRole(messages[mIdx]) === 'user') continue;
       const parts = getParts(messages[mIdx]);
       for (let pIdx = 0; pIdx < parts.length; pIdx++) {
@@ -872,7 +830,7 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
     const frontierLogChars = Number(config.frontierLogChars ?? 4200);
 
     for (const rec of scan.occurrences) {
-      if (rec.mIdx < frontierStartIdx) continue;
+      if (rec.mIdx < Math.max(frontierStartIdx, activeBoundary)) continue;
       const role = getRole(messages[rec.mIdx]);
       if (role === 'user') continue;
       if (isProtectedRecord(rec, config, protectedToolsSet)) continue;
@@ -884,87 +842,63 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
       const beforeTokens = estimateTokens(content);
       const cleaned = config.frontierNoiseClean !== false ? collapseDuplicateLines(content) : content;
 
-      if (
-        !rec.meta.isError &&
-        config.frontierNoiseClean !== false &&
-        content.length - cleaned.length >= 120 &&
-        (frontierLogChars <= 0 || cleaned.length <= frontierLogChars)
-      ) {
-        if (!dryRun) {
-          rec.meta.setContent(cleaned);
-        }
-        const afterTokens = estimateTokens(cleaned);
-        const saved = Math.max(0, beforeTokens - afterTokens);
-        tokensSaved += saved;
-        prunedParts++;
-        frontierPrunedParts++;
-        frontierHandledParts.add(`${rec.mIdx}:${rec.pIdx}`);
-        details.push({
-          rule: 'frontier-noise-clean',
-          mIdx: rec.mIdx,
-          pIdx: rec.pIdx,
-          tool: rec.meta.tool,
-          target: rec.target || '',
-          refId: null,
-          tokensBefore: beforeTokens,
-          tokensAfter: afterTokens,
-          tokensSaved: saved,
-          beforePreview: content.slice(0, 260),
-          afterPreview: cleaned.slice(0, 320),
-        });
-      } else if (frontierLogChars > 0 && content.length > frontierLogChars && content.length <= maxHotToolOutputChars) {
-        const probeStub = buildHotTrimStub({
-          refId: 'v000',
+      const canFold = content.length - cleaned.length >= 120 &&
+        (frontierLogChars <= 0 || cleaned.length <= frontierLogChars);
+      const keepLines = adaptive && frontierLogChars > 0 && canFold;
+      const trimLog = frontierLogChars > 0 && content.length > frontierLogChars && content.length <= maxHotToolOutputChars;
+      let replacement;
+      let refId = null;
+      if (canFold && !keepLines && !rec.meta.isError) {
+        replacement = cleaned;
+      } else if (keepLines || trimLog) {
+        const stubFor = (refId) => buildHotTrimStub({
+          refId,
           tool: rec.meta.tool,
           target: rec.target,
           content,
           isError: rec.meta.isError,
+          exitCode: rec.exitCode,
+          foldedLines: keepLines ? cleaned : undefined,
         });
-        if (!probeStub || probeStub.length >= content.length) continue;
-
+        const probe = stubFor('v000');
+        if (probe.length >= content.length || estimateTokens(probe) >= beforeTokens) continue;
         const entry = maybeVault({
           tool: rec.meta.tool,
           target: rec.target,
-          summary: extractSignalSummary(rec.meta.tool, content, rec.target),
+          summary: extractSignalSummary(rec.meta.tool, content, rec.target, rec.exitCode),
           content,
         });
-        const replacement = buildHotTrimStub({
-          refId: entry.refId,
-          tool: rec.meta.tool,
-          target: rec.target,
-          content,
-          isError: rec.meta.isError,
-        });
-
-        if (replacement && replacement.length < content.length) {
-          if (!dryRun) {
-            rec.meta.setContent(replacement);
-          }
-          const afterTokens = estimateTokens(replacement);
-          const saved = Math.max(0, beforeTokens - afterTokens);
-          tokensSaved += saved;
-          prunedParts++;
-          frontierPrunedParts++;
-          frontierHandledParts.add(`${rec.mIdx}:${rec.pIdx}`);
-          details.push({
-            rule: 'frontier-log-trim',
-            mIdx: rec.mIdx,
-            pIdx: rec.pIdx,
-            tool: rec.meta.tool,
-            target: rec.target || '',
-            refId: entry.refId,
-            tokensBefore: beforeTokens,
-            tokensAfter: afterTokens,
-            tokensSaved: saved,
-            beforePreview: content.slice(0, 260),
-            afterPreview: replacement.slice(0, 320),
-          });
-        }
+        refId = entry.refId;
+        replacement = stubFor(refId);
+      } else {
+        continue;
       }
+
+      if (replacement.length >= content.length) continue;
+      if (!dryRun) rec.meta.setContent(replacement);
+      const afterTokens = estimateTokens(replacement);
+      const saved = Math.max(0, beforeTokens - afterTokens);
+      tokensSaved += saved;
+      prunedParts++;
+      frontierPrunedParts++;
+      frontierHandledParts.add(`${rec.mIdx}:${rec.pIdx}`);
+      details.push({
+        rule: keepLines || !refId ? 'frontier-noise-clean' : 'frontier-log-trim',
+        mIdx: rec.mIdx,
+        pIdx: rec.pIdx,
+        tool: rec.meta.tool,
+        target: rec.target || '',
+        refId,
+        tokensBefore: beforeTokens,
+        tokensAfter: afterTokens,
+        tokensSaved: saved,
+        beforePreview: content.slice(0, 260),
+        afterPreview: replacement.slice(0, 320),
+      });
     }
 
     for (const rec of scan.occurrences) {
-      if (rec.mIdx < activeBoundary) continue;
+      if (rec.mIdx < activeBoundary || (adaptive && rec.mIdx < frontierStartIdx)) continue;
       if (frontierHandledParts.has(`${rec.mIdx}:${rec.pIdx}`)) continue;
       if (isReadLikeTool(rec.lowerTool)) continue;
       const role = getRole(messages[rec.mIdx]);
@@ -982,13 +916,14 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
         target: rec.target,
         content,
         isError: rec.meta.isError,
+        exitCode: rec.exitCode,
       });
       if (!probeStub || probeStub.length >= content.length) continue;
 
       const entry = maybeVault({
         tool: rec.meta.tool,
         target: rec.target,
-        summary: extractSignalSummary(rec.meta.tool, content, rec.target),
+        summary: extractSignalSummary(rec.meta.tool, content, rec.target, rec.exitCode),
         content,
       });
       const replacement = buildHotTrimStub({
@@ -997,6 +932,7 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
         target: rec.target,
         content,
         isError: rec.meta.isError,
+        exitCode: rec.exitCode,
       });
 
       if (replacement && replacement.length < content.length) {
@@ -1037,17 +973,25 @@ export function pruneMessagesInPlace(sessionId, messages, rawConfig, dataDir, op
     : estimateConversationTokens(messages);
 
   if (!dryRun) {
-    setRuntimeState(runtimeKey, { lastTransformedCount: messages.length });
-    if (epochAdvanced || prunedParts > 0 || ledger.stats.activePruneBoundary !== activeBoundary) {
-      ledger.stats.activePruneBoundary = activeBoundary;
-      ledger.stats.lastTransformedCount = messages.length;
-      ledger.stats.lastEstimatedTokens = estimatedTokensAfter;
-      if (epochAdvanced) ledger.stats.cacheEpochsAdvanced = (ledger.stats.cacheEpochsAdvanced || 0) + 1;
-      if (prunedParts > 0) {
-        ledger.stats.prunePasses = (ledger.stats.prunePasses || 0) + 1;
-        ledger.stats.totalTokensSaved = (ledger.stats.totalTokensSaved || 0) + tokensSaved;
-      }
-      saveLedger(sessionId, ledger, dataDir);
+    setRuntimeState(runtimeKey, { lastTransformedCount: messages.length, compactionsRecorded: ledger.stats.compactionsRecorded });
+    const decisionChanged = adaptiveGate && costDecision && (
+      ledger.stats.lastTransformedCount !== messages.length ||
+      ledger.stats.lastAdaptiveDecision?.reason !== costDecision.reason
+    );
+    if (decisionChanged || epochAdvanced || prunedParts > 0 || ledger.stats.activePruneBoundary !== activeBoundary) {
+      updateLedgerStats(sessionId, stats => ({
+        ...(stats.compactionsRecorded === ledger.stats.compactionsRecorded && {
+          activePruneBoundary: activeBoundary,
+          ...(decisionChanged && { lastAdaptiveDecision: costDecision }),
+          lastTransformedCount: messages.length,
+          lastEstimatedTokens: estimatedTokensAfter,
+          lastContextLimit: contextLimit,
+          lastTriggerRatio: config.compaction?.triggerRatio,
+        }),
+        cacheEpochsAdvanced: stats.cacheEpochsAdvanced + Number(epochAdvanced),
+        prunePasses: stats.prunePasses + Number(prunedParts > 0),
+        totalTokensSaved: stats.totalTokensSaved + tokensSaved,
+      }), dataDir);
     }
   }
 

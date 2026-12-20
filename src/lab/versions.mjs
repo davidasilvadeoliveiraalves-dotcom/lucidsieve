@@ -1,7 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { ACCELERATED_PRESET, DEFAULT_CONFIG, PERFORMANCE_PRESET } from '../core/config.mjs';
+import { ACCELERATED_PRESET, DEFAULT_CONFIG, PERFORMANCE_PRESET, resolveProfile } from '../core/config.mjs';
 import { pruneMessagesInPlace } from '../core/pruner.mjs';
 import { estimateConversationTokens, estimateMessageTokens } from '../core/tokens.mjs';
 import { listVaultIndex } from '../core/vault.mjs';
@@ -94,8 +94,8 @@ export const VERSION_PROFILES = Object.freeze([
     id: 'v3-performance',
     version: 'v3.1.0',
     label: 'v3.1 AI-First Perf',
-    focus: 'Qualidade máxima',
-    summary: 'Perfil ativo: Hot Window de 8 turnos, sem cortar logs frescos nem reasoning, limpando só context rot.',
+    focus: 'Preservação',
+    summary: 'Janela de 8 mensagens, sem cortar logs frescos nem reasoning, limpando só context rot.',
     config: {
       ...DEFAULT_CONFIG,
       ...PERFORMANCE_PRESET,
@@ -123,6 +123,22 @@ export const VERSION_PROFILES = Object.freeze([
       },
       testMode: { enabled: true, dryRun: false, trace: false, preset: 'accelerated' },
     },
+  },
+  {
+    id: 'v5-performance',
+    version: 'v5.1.0',
+    label: 'v5.1 Performance',
+    focus: 'Previsão fixa',
+    summary: 'Protege oito mensagens recentes e estima dez leituras futuras do cache.',
+    config: resolveProfile({ profile: 'performance' }),
+  },
+  {
+    id: 'v6-adaptive',
+    version: 'v6.0.0',
+    label: 'v6.0 Adaptativo',
+    focus: 'Previsão adaptativa',
+    summary: 'Resume logs na chegada e escolhe o trecho a reescrever pelo custo do cache e das recuperações recentes.',
+    config: resolveProfile({ profile: 'adaptive' }),
   },
 ]);
 
@@ -186,7 +202,7 @@ function simulateProfileVersion(profile, sharedTranscript, rawBaselineTokens, mo
       liveMessages.push(msg);
 
       const t0 = performance.now();
-      const res = pruneMessagesInPlace(sessionId, liveMessages, profile.config, sandboxDir, { dryRun: false });
+      const res = pruneMessagesInPlace(sessionId, liveMessages, profile.config, sandboxDir, { dryRun: false, modelID: modelId });
       const elapsedMs = Number((performance.now() - t0).toFixed(2));
       latencies.push(elapsedMs);
 
@@ -317,7 +333,7 @@ export function runVersionSimulation(options = {}) {
           freezeRatioPct: perf.freezeRatioPct,
           cacheHitRatePct: perf.cost.cacheHitRatePct,
           vaultRefs: perf.vaultRefs,
-          note: 'Preserva 8 turnos quentes, logs frescos e reasoning; remove context rot.',
+          note: 'Referência fixa para preservação de contexto. O simulador não mede a qualidade das respostas.',
         }
       : null,
   };

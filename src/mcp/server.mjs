@@ -14,11 +14,12 @@
 
 import { getDataDir, loadConfig, projectMemoryDir, resolveSessionId } from '../core/config.mjs';
 import { loadLedger, pinAnchor, unpinAnchor } from '../core/ledger.mjs';
+import { adaptConfigForContextLimit } from '../core/tokens.mjs';
 import { archiveToolOutput, listVaultIndex, recallFromVault, searchVault } from '../core/vault.mjs';
 
 const SERVER_INFO = {
   name: 'lucidsieve',
-  version: '5.0.0',
+  version: '6.0.0',
 };
 
 const PROTOCOL_VERSION = '2024-11-05';
@@ -219,7 +220,7 @@ export function handleToolCall(name, args = {}, dataDir = getDataDir()) {
     }
     const metaHeader =
       res.mode === 'query'
-        ? `[LucidSieve Recall #${res.entry.refId} | ${res.entry.tool} ${res.entry.target || ''} | session=${sessionId} | query="${res.query}" | ${res.matchCount} lines shown / ${res.totalLines} total]`
+        ? `[LucidSieve Recall #${res.entry.refId} | ${res.entry.tool} ${res.entry.target || ''} | session=${sessionId} | query="${res.query}" | ${res.matchCount} lines shown / ${res.totalLines} total${res.truncated ? ' (clipped)' : ''}]`
         : `[LucidSieve Recall #${res.entry.refId} | ${res.entry.tool} ${res.entry.target || ''} | session=${sessionId} | lines ${res.startLine}-${res.endLine} of ${res.totalLines}${res.truncated ? ' (more available)' : ''}]`;
     return textResult(`${metaHeader}\n${res.content}`);
   }
@@ -238,7 +239,7 @@ export function handleToolCall(name, args = {}, dataDir = getDataDir()) {
     for (const r of res.results) {
       lines.push(`- #${r.refId} [${r.tool}${r.target ? ' ' + r.target : ''} | ${r.lines}L]`);
       for (const h of r.hits) {
-        lines.push(`    L${h.line}: ${h.text}`);
+        lines.push(`    L${h.line}:${h.column}: ${h.text}`);
       }
     }
     return textResult(lines.join('\n'));
@@ -281,15 +282,21 @@ export function handleToolCall(name, args = {}, dataDir = getDataDir()) {
     const vault = listVaultIndex(sessionId, dataDir);
     const est = ledger.stats.lastEstimatedTokens || 0;
     const limit = ledger.stats.lastContextLimit || config.defaultContextLimit;
+    const trigger = ledger.stats.lastTriggerRatio
+      ?? adaptConfigForContextLimit(config, limit).compaction?.triggerRatio ?? 0.68;
     const pct = limit > 0 ? ((est / limit) * 100).toFixed(1) : '0.0';
     const touchedCount = Object.keys(ledger.filesTouched || {}).length;
     const lines = [
       `LucidSieve Pulse (session: ${sessionId})`,
-      `- Pressure: ~${est.toLocaleString()} / ${limit.toLocaleString()} tokens (${pct}% | compact trigger: ${Math.round((config.compaction?.triggerRatio ?? 0.68) * 100)}%)`,
+      `- Pressure: ~${est.toLocaleString()} / ${limit.toLocaleString()} tokens (${pct}% | compact trigger: ${Math.round(trigger * 100)}%)`,
       `- Savings: ~${(ledger.stats.totalTokensSaved || 0).toLocaleString()} tokens pruned across ${ledger.stats.prunePasses || 0} passes (${ledger.stats.cacheEpochsAdvanced || 0} cache epochs)`,
       `- Memory: ${ledger.pins.length} pins, ${touchedCount} files tracked, ${ledger.activeErrors.length} active errors, ${ledger.stats.compactionsRecorded || 0} compactions`,
       `- Vault: ${vault.length} lossless refs stored (latest: ${vault.length > 0 ? '#' + vault[vault.length - 1].refId : 'none'})`,
     ];
+    const decision = ledger.stats.lastAdaptiveDecision;
+    if (decision) {
+      lines.push(`- Adaptive last decision (${decision.reason}) · ${decision.horizon} future turns · ${decision.hotTurns} recent messages protected · ${decision.affected} cached tokens affected · ${decision.recallTokens} recent recall tokens`);
+    }
     return textResult(lines.join('\n'));
   }
 

@@ -1,73 +1,24 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { ACCELERATED_PRESET, DEFAULT_CONFIG, loadConfig, sanitizeSessionId } from '../core/config.mjs';
+import { resolveLabConfig, sanitizeSessionId } from '../core/config.mjs';
 import { buildCompactionBlock } from '../core/compaction.mjs';
 import { captureObjectiveFromMessages, recordToolObservation } from '../core/ledger.mjs';
+import { extractExitCode } from '../core/noise-trimmer.mjs';
 import { pruneMessagesInPlace } from '../core/pruner.mjs';
 import { estimateConversationTokens, estimateMessageTokens } from '../core/tokens.mjs';
 import { listVaultIndex } from '../core/vault.mjs';
 import { estimateTimelineCost, resolveModelPricing } from './cost-model.mjs';
 
-function mergeDeep(base, override) {
-  if (!override || typeof override !== 'object' || Array.isArray(override)) {
-    return base;
-  }
-  const result = { ...base };
-  for (const [key, value] of Object.entries(override)) {
-    if (
-      value !== null &&
-      typeof value === 'object' &&
-      !Array.isArray(value) &&
-      base[key] !== null &&
-      typeof base[key] === 'object' &&
-      !Array.isArray(base[key])
-    ) {
-      result[key] = mergeDeep(base[key], value);
-    } else if (value !== undefined) {
-      result[key] = value;
-    }
-  }
-  return result;
-}
-
 function buildReplayConfig(config = {}, dryRun = false) {
-  const loaded = loadConfig();
-  const baseStandard =
-    loaded?.testMode?.enabled && loaded?.testMode?.preset === 'accelerated'
-      ? mergeDeep(DEFAULT_CONFIG, {
-          protectedTools: loaded.protectedTools,
-          protectedFilePatterns: loaded.protectedFilePatterns,
-          defaultContextLimit: loaded.defaultContextLimit,
-          vaultRetentionDays: loaded.vaultRetentionDays,
-          testMode: { enabled: false, dryRun: false, trace: false, preset: 'none' },
-        })
-      : {
-          ...loaded,
-          compaction: { ...(loaded?.compaction || DEFAULT_CONFIG.compaction) },
-          testMode: { enabled: false, dryRun: false, trace: false, preset: 'none' },
-        };
-
-  const userCfg = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
-  const { accelerated, ...restConfig } = userCfg;
-  let effective = mergeDeep(baseStandard, restConfig);
-
-  const wantsAccelerated =
-    Boolean(accelerated) ||
-    Boolean(effective?.testMode?.enabled && effective?.testMode?.preset === 'accelerated');
-  const effectiveDryRun = Boolean(dryRun || effective?.testMode?.dryRun);
-
-  if (wantsAccelerated) {
-    effective = mergeDeep(effective, ACCELERATED_PRESET);
+  const { accelerated, ...overrides } = config || {};
+  if (accelerated) {
+    overrides.testMode = { ...overrides.testMode, enabled: true, preset: 'accelerated' };
   }
-
-  effective.testMode = {
-    ...(effective.testMode || DEFAULT_CONFIG.testMode),
-    enabled: Boolean(effective?.testMode?.enabled || wantsAccelerated || effectiveDryRun),
-    dryRun: effectiveDryRun,
-    preset: wantsAccelerated ? 'accelerated' : effective?.testMode?.preset || 'none',
-  };
-
+  const effective = resolveLabConfig(overrides);
+  if (dryRun || effective.testMode?.dryRun) {
+    effective.testMode = { ...effective.testMode, enabled: true, dryRun: true };
+  }
   return effective;
 }
 
@@ -161,7 +112,8 @@ export function normalizeReplayMessages(input, sessionId = 'lab-replay') {
         inputObj.content = rawItem.inputContent;
       }
 
-      const isError = Boolean(rawItem.isError);
+      const isError = Boolean(rawItem.isError || rawItem.is_error);
+      const exitCode = extractExitCode(rawItem);
       const outputStr = stringifyContent(
         rawItem.content !== undefined ? rawItem.content : rawItem.output ?? rawItem.error ?? '',
       );
@@ -180,6 +132,7 @@ export function normalizeReplayMessages(input, sessionId = 'lab-replay') {
             state: {
               status: isError ? 'error' : 'completed',
               input: inputObj,
+              ...(exitCode != null && { exitCode }),
               ...(isError ? { error: outputStr } : { output: outputStr }),
             },
           },
@@ -228,6 +181,7 @@ function extractToolObservations(msg) {
       observations.push({
         tool: String(part.tool || 'unknown'),
         args: part.state.input || part.input || {},
+        exitCode: extractExitCode(part.state) ?? extractExitCode(part),
         output,
         isError,
       });
@@ -239,11 +193,12 @@ function extractToolObservations(msg) {
       part.type === 'tool-invocation' ||
       part.type === 'tool_result'
     ) {
-      const isError = Boolean(part.isError || part.state === 'error');
+      const isError = Boolean(part.isError || part.is_error || part.state === 'error');
       const output = part.output ?? part.result ?? part.content ?? '';
       observations.push({
         tool: String(part.toolName || part.tool || part.name || 'unknown'),
         args: part.args || part.input || {},
+        exitCode: extractExitCode(part),
         output,
         isError,
       });
@@ -389,7 +344,7 @@ export function runCustomReplay({
         liveMessages,
         effectiveConfig,
         sandboxDir,
-        { dryRun: effectiveDryRun },
+        { dryRun: effectiveDryRun, modelID: resolvedModel.id },
       );
       const durationMs = Number((performance.now() - t0).toFixed(2));
 
@@ -425,6 +380,8 @@ export function runCustomReplay({
         activeBoundary: pruneRes.activeBoundary,
         epochAdvanced: Boolean(pruneRes.epochAdvanced),
         prefixMutated,
+        preservedPrefixTokens: pruneRes.preservedPrefixTokens,
+        costDecision: pruneRes.costDecision,
         prunedParts: pruneRes.prunedParts,
         durationMs,
       });

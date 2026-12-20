@@ -69,14 +69,14 @@ describe('Config & Stub Builders for Pruner V2 Rules', () => {
     assert.equal(ACCELERATED_PRESET.minEpochSavingsRatio, 0.22);
 
     const loaded = loadConfig();
-    assert.equal(loaded.profile, 'performance');
+    assert.equal(loaded.profile, 'adaptive');
     assert.equal(loaded.hotTurns, 8);
     assert.equal(loaded.maxOldToolOutputChars, 6000);
     assert.equal(loaded.maxWriteInputChars, 8000);
     assert.equal(loaded.maxHotToolOutputChars, 32000);
     assert.equal(loaded.maxOldReasoningChars, 0);
     assert.equal(loaded.frontierNoiseClean, true);
-    assert.equal(loaded.frontierLogChars, 0);
+    assert.equal(loaded.frontierLogChars, 4200);
     assert.equal(loaded.cacheRoiGate, false);
     assert.equal(loaded.minEpochSavingsRatio, 0.28);
     assert.equal(loaded.pressureBypassRatio, 0.45);

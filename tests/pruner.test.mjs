@@ -36,6 +36,49 @@ function v1UserMsg(sessionID, text) {
 }
 
 describe('Cache-Stable Epoch Pruner', () => {
+  it('keeps changed results and successful output followed by an error, even during an epoch', (t) => {
+    const dir = mkTempDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const original = 'before'.repeat(100);
+    const bash = (command, text, status) => v1ToolMsg('changes', 'bash', { command }, text, status);
+    const v2 = (result) => ({ role: 'assistant', content: [{ type: 'tool-result', toolName: 'bash', result }] });
+    const messages = [
+      bash('git status', original),
+      bash('npm test', original),
+      v2(original),
+      bash('npm run build', 'x'.repeat(7000)),
+      bash('git status', 'after'.repeat(120)),
+      bash('npm test', original, 'error'),
+      v2(original),
+    ];
+    const result = pruneMessagesInPlace('changes', messages, { ...DEFAULT_CONFIG, hotTurns: 2 }, dir);
+    assert.equal(result.epochAdvanced, true);
+    assert.equal(result.costDecision.first, 3);
+    assert.equal(messages[0].parts[0].state.output, original);
+    assert.equal(messages[1].parts[0].state.output, original);
+    assert.equal(messages[2].content[0].result, original);
+  });
+
+  it('keeps errors open after unrelated successes, edits and failed retries', (t) => {
+    const dir = mkTempDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const error = 'FAIL auth test\n' + 'x'.repeat(600);
+    const messages = [
+      v1ToolMsg('checks', 'bash', { command: 'npm test', cwd: 'api' }, error, 'error'),
+      v1ToolMsg('checks', 'bash', { command: 'pwd' }, '/home'),
+      v1ToolMsg('checks', 'edit', { filePath: 'readme.md' }, 'ok'),
+      v1ToolMsg('checks', 'bash', { command: 'npm test', cwd: 'ui' }, 'PASS'),
+      v1ToolMsg('checks', 'bash', { command: 'npm test', cwd: 'api' }, 'FAIL auth test'),
+    ];
+    const cfg = { ...DEFAULT_CONFIG, hotTurns: 2, cacheEpochStep: 1 };
+    const pending = pruneMessagesInPlace('checks', messages, cfg, dir);
+    assert.equal(pending.epochAdvanced, false);
+    assert.equal(messages[0].parts[0].state.output, error);
+    messages.push(v1ToolMsg('checks', 'bash', { command: 'npm test', cwd: 'api' }, 'PASS'));
+    const verified = pruneMessagesInPlace('checks', messages, cfg, dir);
+    assert.equal(verified.details[0].rule, 'resolved-error');
+  });
+
   it('prunes duplicate calls, superseded reads, resolved errors, and huge outputs while shielding user/bootstrap/protected/hot window', () => {
     const dir = mkTempDir();
     try {
@@ -63,7 +106,7 @@ describe('Cache-Stable Epoch Pruner', () => {
         // Hot window starts here (last 4 turns)
         v1ToolMsg('s1', 'read', { filePath: 'src/hot.ts' }, makeBigText('hot file', 100)),
         v1UserMsg('s1', 'Now check edge cases'),
-        v1ToolMsg('s1', 'grep', { pattern: 'token' }, 'src/app.ts:10'),
+        v1ToolMsg('s1', 'grep', { pattern: 'token' }, bigGrep),
         v1UserMsg('s1', 'Looks good'),
       ];
 

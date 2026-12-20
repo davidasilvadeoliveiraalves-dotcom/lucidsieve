@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import { loadConfig, resolveEffectiveConfig } from '../src/core/config.mjs';
+import { DEFAULT_CONFIG_PATH, loadConfig, resolveEffectiveConfig } from '../src/core/config.mjs';
 import { runComparison } from '../src/lab/compare.mjs';
 import {
   getLiveTestModeStatus,
@@ -18,6 +18,41 @@ function mkTempDir() {
 }
 
 describe('LucidSieve Test Mode & Test Lab', () => {
+  it('applies named profiles to minimal files and to the distributed config', (t) => {
+    const dir = mkTempDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'profile.json');
+    const distributed = JSON.parse(fs.readFileSync(DEFAULT_CONFIG_PATH, 'utf8'));
+    for (const base of [{}, distributed]) {
+      for (const [profile, turns, trigger] of [
+        ['performance', 8, 0.62], ['balanced', 6, 0.68], ['accelerated', 2, 0.35], ['adaptive', 8, 0.62],
+      ]) {
+        fs.writeFileSync(file, JSON.stringify({ ...base, profile }));
+        const config = loadConfig(file);
+        assert.equal(config.hotTurns, turns, profile);
+        assert.equal(config.compaction.triggerRatio, trigger, profile);
+        assert.equal(config.compaction.cooldownMs, profile === 'accelerated' ? 5000 : 120000);
+      }
+    }
+    const explicit = resolveEffectiveConfig({ hotTurns: 5, compaction: { warnRatio: 0.1 } },
+      { profile: 'accelerated', protectedTools: ['custom'], costAwarePruning: false });
+    assert.equal(explicit.hotTurns, 5);
+    assert.equal(explicit.compaction.warnRatio, 0.1);
+    assert.equal(explicit.compaction.triggerRatio, 0.35);
+    assert.deepEqual(explicit.protectedTools, ['custom']);
+    assert.equal(explicit.costAwarePruning, false);
+  });
+
+  it('uses the same profile values in the runtime and custom comparison', () => {
+    const report = runComparison({ turns: 6, customConfig: { profile: 'accelerated' } });
+    const custom = report.arms.find(arm => arm.id === 'custom');
+    const fast = report.arms.find(arm => arm.id === 'accelerated');
+    assert.equal(custom.configUsed.hotTurns, 2);
+    assert.deepEqual(custom.configUsed, fast.configUsed);
+    assert.equal(resolveEffectiveConfig({ profile: 'accelerated' }).hotTurns, 2);
+    assert.equal(resolveEffectiveConfig({ profile: 'balanced' }).frontierLogChars, 4200);
+  });
+
   it('supports LUCIDSIEVE_TEST_MODE env overrides (shadow, accelerated, off)', () => {
     const prev = process.env.LUCIDSIEVE_TEST_MODE;
     try {
@@ -172,7 +207,7 @@ describe('LucidSieve Test Mode & Test Lab', () => {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           model: 'claude-sonnet-4',
-          config: { hotTurns: 4, cacheEpochStep: 2, maxWriteInputChars: 1200, maxHotToolOutputChars: 5000 },
+          config: { profile: 'performance', hotTurns: 4, cacheEpochStep: 2, maxWriteInputChars: 1200, maxHotToolOutputChars: 5000 },
           turns: [
             { role: 'user', content: 'Generate client and run tests' },
             { role: 'assistant', tool: 'write_file', target: 'src/gen/client.ts', inputContent: bigWritePayload, content: 'Wrote src/gen/client.ts' },

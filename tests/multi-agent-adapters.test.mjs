@@ -22,6 +22,30 @@ function mkTempDir(prefix = 'lucidsieve-agents-') {
 }
 
 describe('Universal Hook Adapter (Claude Code & Gemini CLI)', () => {
+  it('prefers the process exit code and recognizes test counters without a code', (t) => {
+    const dir = mkTempDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const post = (tool_response) => {
+      handleHookPayload({
+        session_id: 'status', tool_name: 'Bash', tool_input: { command: 'npm test' }, tool_response,
+      }, { event: 'PostToolUse', dataDir: dir });
+      return loadLedger('status', dir).verifiedCommands.at(-1).ok;
+    };
+    assert.equal(post('ℹ tests 78\nℹ pass 78\nℹ fail 0'), true);
+    assert.equal(post('✔ handles AssertionError and FAIL markers\n# fail 0'), true);
+    assert.equal(post('Tests: 13 passed, 0 failed. Errors: 0'), true);
+    assert.equal(post('Tests: 13 passed, 1 failed. Errors: 0'), false);
+    assert.equal(post('ℹ pass 0\nℹ fail 1'), false);
+    assert.equal(post({ stdout: 'FAIL fixture', exit_code: 0 }), true);
+    assert.equal(post({ stdout: 'No output', exitCode: 7 }), false);
+    assert.equal(post({ stdout: 'PASS', is_error: true }), false);
+    handleHookPayload({
+      session_id: 'status', tool_name: 'Bash', tool_input: { command: 'demo' },
+      output: { stdout: 'FAIL fixture', exit_code: 0 },
+    }, { event: 'PostToolUse', dataDir: dir });
+    assert.equal(loadLedger('status', dir).verifiedCommands.at(-1).ok, true);
+  });
+
   it('captures tool observations, vaults oversized outputs, and injects Anti-Amnesia Ledger on PreCompact / PreCompress', () => {
     const dir = mkTempDir('lucidsieve-hook-');
     try {

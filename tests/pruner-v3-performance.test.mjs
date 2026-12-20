@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { buildCompactionBlock } from '../src/core/compaction.mjs';
-import { createConfigLoader, DEFAULT_CONFIG, loadConfig, PERFORMANCE_PRESET } from '../src/core/config.mjs';
+import { createConfigLoader, DEFAULT_CONFIG, resolveEffectiveConfig, PERFORMANCE_PRESET } from '../src/core/config.mjs';
 import { loadLedger, pinAnchor, recordToolObservation } from '../src/core/ledger.mjs';
 import { buildHotTrimStub, buildVaultStub, isAlreadyDistilled } from '../src/core/noise-trimmer.mjs';
 import { pruneMessagesInPlace } from '../src/core/pruner.mjs';
@@ -432,7 +432,7 @@ describe('LucidSieve v3: Structural Distillers, Priority Compaction, Bounded Vau
   it('AI-First PERFORMANCE_PRESET keeps 10KB frontier logs and reasoning intact while still removing stale context rot', () => {
     const dir = mkTempDir();
     try {
-      const activeCfg = loadConfig();
+      const activeCfg = resolveEffectiveConfig({ profile: 'performance' });
       assert.equal(activeCfg.profile, 'performance');
       assert.equal(PERFORMANCE_PRESET.hotTurns, 8);
       assert.equal(PERFORMANCE_PRESET.frontierLogChars, 0);
@@ -632,16 +632,20 @@ describe('LucidSieve Adaptive Multi-Provider & Small-Window Support', () => {
     }
   });
 
-  it('simulates LucidSieve version evolution (v1 -> v2 -> v3 -> v3.1 AI-First vs Economy) via runVersionSimulation and /api/versions', async () => {
-    const sim = runVersionSimulation({ turns: 16, outputKb: 6, model: 'claude-sonnet-4' });
-    assert.equal(sim.versions.length, 6);
+  it('simulates LucidSieve version evolution (v1 -> v2 -> v3 -> v3.1 -> v5.1 -> v6.0) via runVersionSimulation and /api/versions', async () => {
+    const sim = runVersionSimulation({ turns: 36, outputKb: 6, model: 'claude-sonnet-4' });
+    assert.equal(sim.versions.length, 8);
     assert.deepEqual(
       sim.versions.map((v) => v.id),
-      ['baseline', 'v1', 'v2', 'v3', 'v3-performance', 'v3-accelerated'],
+      ['baseline', 'v1', 'v2', 'v3', 'v3-performance', 'v3-accelerated', 'v5-performance', 'v6-adaptive'],
     );
     for (const v of sim.versions.filter((x) => x.id !== 'baseline')) {
       assert.ok(v.finalTokens < sim.rawBaselineTokens, `Expected ${v.id} to reduce tokens vs baseline`);
     }
+    const adaptive = sim.versions.find(v => v.id === 'v6-adaptive');
+    const previous = sim.versions.find(v => v.id === 'v5-performance');
+    assert.ok(adaptive.cost.optimizedUsd < previous.cost.optimizedUsd);
+    assert.equal(adaptive.rulesFired.includes('frontier-log-trim'), true);
     const perfVer = sim.versions.find((v) => v.id === 'v3-performance');
     assert.equal(perfVer.rulesFired.includes('frontier-log-trim'), false);
     assert.equal(perfVer.rulesFired.includes('old-reasoning'), false);
@@ -657,7 +661,7 @@ describe('LucidSieve Adaptive Multi-Provider & Small-Window Support', () => {
       });
       assert.equal(res.status, 200);
       const json = await res.json();
-      assert.equal(json.versions.length, 6);
+      assert.equal(json.versions.length, 8);
     } finally {
       await new Promise((resolve) => server.close(resolve));
     }

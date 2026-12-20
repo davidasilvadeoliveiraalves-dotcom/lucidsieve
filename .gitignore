@@ -7,3 +7,4 @@ node_modules/
 Thumbs.db
 *.lucidsieve-bak
 coverage/
+/dist/*.tgz

@@ -196,7 +196,7 @@ function printVersionSimulationReport(sim) {
   }
   if (sim.bestQuality) {
     console.log(
-      `\n${C.cyan}${C.bold}[★ QUALIDADE IA]${C.reset} ${sim.bestQuality.label} — ${sim.bestQuality.finalTokens.toLocaleString()} tok (-${sim.bestQuality.reductionPct}%), Freeze=${sim.bestQuality.freezeRatioPct}%, CacheHit=${sim.bestQuality.cacheHitRatePct}%`,
+      `\n${C.cyan}${C.bold}[★ REFERÊNCIA DE PRESERVAÇÃO]${C.reset} ${sim.bestQuality.label} — ${sim.bestQuality.finalTokens.toLocaleString()} tok (-${sim.bestQuality.reductionPct}%), Freeze=${sim.bestQuality.freezeRatioPct}%, CacheHit=${sim.bestQuality.cacheHitRatePct}%`,
     );
   }
   if (sim.bestCost) {
@@ -259,7 +259,7 @@ Uso:
   npm run lab -- --compare [--turns 18 --output-kb 6 --model claude-sonnet-4] [--apply-winner]
                                                 Compara Baseline vs Padrão vs Acelerado com custo USD (e opcionalmente aplica o vencedor)
   npm run lab:versions [--turns 24 --output-kb 8 --model claude-sonnet-4]
-                                                Simula a evolução entre versões (v1.0 -> v2.0 -> v3.0 -> v3.1 AI-First vs Economia)
+                                                Compara os perfis históricos da v1.0 à v6.0 adaptativa
   npm run lab -- --scenario <id>                Roda um cenário específico
   npm run lab -- --scenario custom-stress --turns 30 --output-kb 8 --accelerated
   npm run lab -- --mode shadow|trace|accelerated|off   Alterna o modo de teste ao vivo em lucidsieve.config.json

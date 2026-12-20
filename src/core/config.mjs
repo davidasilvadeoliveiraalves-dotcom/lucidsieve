@@ -173,21 +173,44 @@ function applyEnvAndPreset(config) {
   return effective;
 }
 
-export function loadConfig(configPath = process.env.LUCIDSIEVE_CONFIG_PATH || DEFAULT_CONFIG_PATH) {
-  let fileConfig = null;
+function readConfigFile(configPath = process.env.LUCIDSIEVE_CONFIG_PATH || DEFAULT_CONFIG_PATH) {
   try {
     if (configPath && fs.existsSync(configPath)) {
-      fileConfig = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+      return JSON.parse(fs.readFileSync(configPath, 'utf8'));
     }
   } catch {
-    fileConfig = null;
+    // Use defaults when no readable configuration is available.
   }
-  return applyEnvAndPreset(mergeDeep(DEFAULT_CONFIG, fileConfig));
+  return {};
+}
+
+export function resolveProfile(settings) {
+  const profile = settings?.profile;
+  let base = DEFAULT_CONFIG;
+  if (['performance', 'adaptive', 'accelerated'].includes(profile)) {
+    base = mergeDeep(base, PERFORMANCE_PRESET);
+  }
+  if (profile === 'adaptive') base.frontierLogChars = DEFAULT_CONFIG.frontierLogChars;
+  if (profile === 'accelerated') base = mergeDeep(base, ACCELERATED_PRESET);
+  return mergeDeep(base, settings);
+}
+
+export function loadConfig(configPath) {
+  return applyEnvAndPreset(resolveProfile(readConfigFile(configPath)));
 }
 
 export function resolveEffectiveConfig(overrides = {}, baseConfig = null) {
-  const base = baseConfig ? mergeDeep(DEFAULT_CONFIG, baseConfig) : loadConfig();
-  return applyEnvAndPreset(mergeDeep(base, overrides));
+  const settings = mergeDeep(baseConfig ?? readConfigFile() ?? {}, overrides);
+  return applyEnvAndPreset(resolveProfile(settings));
+}
+
+// Comparisons and replays use the project settings without live test-mode overrides.
+export function resolveLabConfig(overrides = {}) {
+  const settings = { ...readConfigFile(), testMode: DEFAULT_CONFIG.testMode };
+  const config = resolveProfile(mergeDeep(settings, overrides));
+  return config.testMode?.enabled && config.testMode?.preset === 'accelerated'
+    ? mergeDeep(config, ACCELERATED_PRESET)
+    : config;
 }
 
 function getEnvOverrideKey() {

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { handleToolCall } from '../src/mcp/server.mjs';
 import pluginDefault, { LucidSievePlugin } from '../src/plugin/index.mjs';
 
 function mkTempDir() {
@@ -40,6 +41,11 @@ describe('Dual OpenCode V1 + V2 Plugin Contract', () => {
         { output: 'Updated src/core.ts' },
       );
 
+      await hooks['tool.execute.after'](
+        { sessionID: 'v1-sess', tool: 'bash', args: { command: 'npm test' } },
+        { error: 'AssertionError: wrong status', isError: true },
+      );
+
       // 3. experimental.chat.messages.transform handles malformed input without throwing
       await hooks['experimental.chat.messages.transform']({}, { messages: [] });
 
@@ -49,6 +55,7 @@ describe('Dual OpenCode V1 + V2 Plugin Contract', () => {
       assert.equal(compactOut.context.length, 1);
       assert.match(compactOut.context[0], /<lucidsieve-anchor-ledger>/);
       assert.match(compactOut.context[0], /src\/core\.ts/);
+      assert.match(compactOut.context[0], /AssertionError: wrong status/);
 
       // Idempotent if invoked twice
       await hooks['experimental.session.compacting']({ sessionID: 'v1-sess' }, compactOut);
@@ -59,6 +66,34 @@ describe('Dual OpenCode V1 + V2 Plugin Contract', () => {
       else process.env.LUCIDSIEVE_DATA_DIR = prevDataDir;
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('reports V2 pressure and the effective small-window trigger without pruning', async (t) => {
+    const dir = mkTempDir();
+    const previous = process.env.LUCIDSIEVE_DATA_DIR;
+    process.env.LUCIDSIEVE_DATA_DIR = dir;
+    t.after(() => {
+      if (previous === undefined) delete process.env.LUCIDSIEVE_DATA_DIR;
+      else process.env.LUCIDSIEVE_DATA_DIR = previous;
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const hooks = new Map();
+    await pluginDefault.setup({
+      directory: dir,
+      skill: { transform() {} },
+      session: { hook: (name, callback) => hooks.set(name, callback) },
+    });
+    const event = {
+      sessionID: 'pressure',
+      messages: [{ role: 'user', limit: { context: 16384 }, content: 'x'.repeat(38000) }],
+    };
+    const pulse = () => handleToolCall('lucidsieve_context_pulse', { session_id: 'pressure' }, dir).content[0].text;
+    await hooks.get('context')(event);
+    assert.match(pulse(), /62\.8% \| compact trigger: 58%/);
+    assert.match(pulse(), /0 passes/);
+    event.messages[0].content = 'x'.repeat(3800);
+    await hooks.get('generate')(event);
+    assert.match(pulse(), /6\.3% \| compact trigger: 58%/);
   });
 
   it('supports V2 PluginSupervisor setup(ctx) for skills and session hooks', async () => {

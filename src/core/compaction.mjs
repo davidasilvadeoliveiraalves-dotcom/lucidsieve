@@ -1,5 +1,5 @@
 import { projectMemoryDir } from './config.mjs';
-import { loadLedger, saveLedger } from './ledger.mjs';
+import { loadLedger, updateLedgerStats } from './ledger.mjs';
 import { adaptConfigForContextLimit, resolveContextLimit } from './tokens.mjs';
 import { listVaultIndex } from './vault.mjs';
 
@@ -182,12 +182,11 @@ export function evaluateCompactionNeed(sessionId, ctx, config, dataDir) {
   const cooldownMs = effectiveConfig?.compaction?.cooldownMs ?? 120000;
   const minTurnsBetween = effectiveConfig?.compaction?.minTurnsBetween ?? 6;
 
-  const ledger = loadLedger(sessionId, dataDir);
-  if (!dryRun) {
-    ledger.stats.lastEstimatedTokens = estimatedTokens;
-    ledger.stats.lastContextLimit = contextLimit;
-    saveLedger(sessionId, ledger, dataDir);
-  }
+  const ledger = dryRun ? loadLedger(sessionId, dataDir) : updateLedgerStats(sessionId, {
+    lastEstimatedTokens: estimatedTokens,
+    lastContextLimit: contextLimit,
+    lastTriggerRatio: triggerRatio,
+  }, dataDir);
 
   if (isChild) {
     return { shouldCompact: false, shouldWarn: false, ratio, estimatedTokens, contextLimit, reason: 'child-session' };
@@ -230,15 +229,14 @@ export function markCompactionStarted(sessionId) {
 
 export function markCompactionFinished(sessionId, turnCount = 0, dataDir) {
   inFlightCompactions.delete(sessionId);
-  const ledger = loadLedger(sessionId, dataDir);
-  ledger.stats.compactionsRecorded = (ledger.stats.compactionsRecorded || 0) + 1;
-  ledger.stats.lastCompactionAt = Date.now();
-  ledger.stats.lastCompactionTurn = turnCount;
-  // Reset prune boundary and frontier watermark cleanly after compaction shrinks the history
-  ledger.stats.activePruneBoundary = 0;
-  ledger.stats.lastTransformedCount = 0;
-  saveLedger(sessionId, ledger, dataDir);
-  return ledger;
+  return updateLedgerStats(sessionId, stats => ({
+    compactionsRecorded: stats.compactionsRecorded + 1,
+    lastCompactionAt: Date.now(),
+    lastCompactionTurn: turnCount,
+    activePruneBoundary: 0,
+    lastTransformedCount: 0,
+    lastAdaptiveDecision: null,
+  }), dataDir);
 }
 
 export function clearCompactionLock(sessionId) {

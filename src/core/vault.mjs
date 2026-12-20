@@ -3,45 +3,10 @@ import fs from 'fs';
 import path from 'path';
 import { getDataDir, getSessionDir, sanitizeSessionId } from './config.mjs';
 import { buildVaultStub, extractSignalSummary } from './noise-trimmer.mjs';
+import { atomicWrite, lockPath, withLock } from './session-storage.mjs';
 
 const INDEX_FILENAME = 'vault-index.json';
-const waitCell = new Int32Array(new SharedArrayBuffer(4));
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
-
-function lockPath(dir) {
-  return path.join(path.dirname(path.dirname(dir)), 'vault-locks', path.basename(dir));
-}
-
-// mkdir is exclusive across processes. Never steal a lock from a slow writer.
-function withLock(dir, run, timeout = 2000) {
-  const lock = lockPath(dir);
-  fs.mkdirSync(path.dirname(lock), { recursive: true });
-  const deadline = performance.now() + timeout;
-  while (true) {
-    try {
-      fs.mkdirSync(lock);
-      break;
-    } catch (err) {
-      // Windows may report access denied while the previous directory is
-      // delete-pending. A retry must still acquire the lock exclusively.
-      const pending = process.platform === 'win32' && ['EPERM', 'EACCES', 'EBUSY'].includes(err.code);
-      if ((!pending && err.code !== 'EEXIST') || performance.now() >= deadline) throw err;
-      Atomics.wait(waitCell, 0, 0, 5);
-    }
-  }
-  try { return run(); }
-  finally { fs.rmdirSync(lock); }
-}
-
-function atomicWrite(file, bytes) {
-  const tmp = file + '.' + crypto.randomUUID() + '.tmp';
-  try {
-    fs.writeFileSync(tmp, bytes, { flag: 'wx', mode: 0o600, flush: true });
-    fs.renameSync(tmp, file);
-  } finally {
-    fs.rmSync(tmp, { force: true });
-  }
-}
 
 function validFile(file, hash) {
   try { return digest(fs.readFileSync(file)) === hash; }
@@ -139,14 +104,14 @@ export function storeInVault(sessionId, payload, dataDir = getDataDir()) {
   return withLock(dir, () => commitEntry(sessionId, payload, dataDir));
 }
 
-export function archiveToolOutput(sessionId, { tool, target, content, summary, isError }, dataDir) {
+export function archiveToolOutput(sessionId, { tool, target, content, summary, isError, exitCode }, dataDir) {
   const entry = storeInVault(sessionId, {
     tool,
     target,
-    summary: summary || extractSignalSummary(tool, content, target),
+    summary: summary || extractSignalSummary(tool, content, target, exitCode),
     content,
   }, dataDir);
-  return buildVaultStub({ refId: entry.refId, tool, target, content, isError });
+  return buildVaultStub({ refId: entry.refId, tool, target, content, isError, exitCode });
 }
 
 function commitEntry(cleanSession, payload, dataDir) {
@@ -261,6 +226,65 @@ export function listVaultIndex(sessionId, dataDir = getDataDir()) {
   return index.entries;
 }
 
+function matchExcerpt(line, match, limit = 220) {
+  if (line.length <= limit) return line;
+  const width = limit - 2;
+  const padding = Math.max(0, Math.floor((width - match[0].length) / 2));
+  let start = Math.max(0, Math.min(line.length - width, match.index - padding));
+  let end = start + width;
+  if (/[\uDC00-\uDFFF]/.test(line[start])) start++;
+  if (/[\uD800-\uDBFF]/.test(line[end - 1])) end--;
+  return (start ? '…' : '') + line.slice(start, end) + (end < line.length ? '…' : '');
+}
+
+function queryLines(lines, regex, maxLines, maxChars) {
+  const selected = new Map();
+  let remaining = maxChars;
+  let truncated = false;
+
+  // Reserve room for matches first. Adjacent lines can otherwise consume the whole page.
+  function add(index, match) {
+    const line = lines[index];
+    if (line === undefined || selected.has(index)) return true;
+    const prefix = `${index + 1}: `;
+    const budget = remaining - prefix.length - (selected.size ? 5 : 0); // "\n---\n"
+    if (selected.size >= maxLines || budget < 3 || (!match && line.length > budget)) {
+      truncated = true;
+      return false;
+    }
+    const text = match ? matchExcerpt(line, match, budget) : line;
+    if (text.length < line.length) truncated = true;
+    selected.set(index, prefix + text);
+    remaining = budget - text.length;
+    return true;
+  }
+
+  for (let i = 0; i < lines.length; i++) {
+    const match = regex.exec(lines[i]);
+    if (match && !add(i, match)) break;
+  }
+  const hits = [...selected.keys()];
+  for (const distance of [1, 2]) {
+    for (const i of hits) {
+      add(i - distance);
+      add(i + distance);
+    }
+  }
+
+  const output = [];
+  let previous;
+  for (const i of [...selected.keys()].sort((a, b) => a - b)) {
+    if (previous !== undefined && i > previous + 1) output.push('---');
+    output.push(selected.get(i));
+    previous = i;
+  }
+  return {
+    matchCount: selected.size,
+    truncated,
+    content: output.length ? output.join('\n') : '(no lines matched query)',
+  };
+}
+
 export function recallFromVault(sessionId, refId, options = {}, dataDir = getDataDir()) {
   const entry = listVaultIndex(sessionId, dataDir).find(e => e.refId === normalizeRefId(refId));
   const found = entry && { entry, sessionId: sanitizeSessionId(sessionId) };
@@ -296,53 +320,13 @@ export function recallFromVault(sessionId, refId, options = {}, dataDir = getDat
 
   if (options.query && String(options.query).trim()) {
     const queryStr = String(options.query).trim();
-    const regex = buildSafeRegex(queryStr);
-    const matches = [];
-    const matchedLineIndices = new Set();
-    for (let i = 0; i < totalLines; i++) {
-      if (regex.test(allLines[i])) {
-        const from = Math.max(0, i - 2);
-        const to = Math.min(totalLines - 1, i + 2);
-        for (let j = from; j <= to; j++) matchedLineIndices.add(j);
-        if (matchedLineIndices.size >= maxLines) break;
-      }
-    }
-    const sorted = [...matchedLineIndices].sort((a, b) => a - b);
-    let prev = -2;
-    let charCount = 0;
-    let charTruncated = false;
-    let shownLines = 0;
-    for (const idx of sorted) {
-      const separator = prev >= 0 && idx > prev + 1 ? '---' : null;
-      let lineText = `${idx + 1}: ${allLines[idx]}`;
-      const addedLen = lineText.length + (separator ? separator.length + 1 : 0) + (matches.length > 0 ? 1 : 0);
-      if (matches.length > 0 && charCount + addedLen > maxChars) {
-        charTruncated = true;
-        break;
-      }
-      if (matches.length === 0 && lineText.length > maxChars) {
-        lineText = `${lineText.slice(0, maxChars)}... [clipped to ${maxChars} chars]`;
-        charTruncated = true;
-      }
-      if (separator) {
-        matches.push(separator);
-        charCount += separator.length + 1;
-      }
-      matches.push(lineText);
-      charCount += lineText.length + (matches.length > 1 ? 1 : 0);
-      shownLines++;
-      prev = idx;
-    }
     return {
       ok: true,
-      sessionId: found.sessionId,
-      entry: found.entry,
+      ...found,
       totalLines,
       mode: 'query',
       query: queryStr,
-      matchCount: shownLines,
-      truncated: charTruncated || sorted.length > shownLines,
-      content: matches.length > 0 ? matches.join('\n') : '(no lines matched query)',
+      ...queryLines(allLines, buildSafeRegex(queryStr), maxLines, maxChars),
     };
   }
 
@@ -396,8 +380,9 @@ function scanSessionVault(sessionId, regex, limit, dataDir) {
     const lines = raw.split(/\r?\n/);
     const hits = [];
     for (let i = 0; i < lines.length; i++) {
-      if (regex.test(lines[i])) {
-        hits.push({ line: i + 1, text: lines[i].slice(0, 220) });
+      const match = regex.exec(lines[i]);
+      if (match) {
+        hits.push({ line: i + 1, column: match.index + 1, text: matchExcerpt(lines[i], match) });
         if (hits.length >= 4) break;
       }
     }
@@ -418,8 +403,9 @@ function scanSessionVault(sessionId, regex, limit, dataDir) {
 // Query-local inverted index. Memory scales with matching terms and documents,
 // not the entire vocabulary. Never retain raw files between queries.
 function rankedSearch(sessionId, query, limit, dataDir) {
-  const terms = text => text.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
-  const postings = new Map(terms(query).map(term => [term, new Map()]));
+  const words = text => text.matchAll(/[\p{L}\p{N}][\p{L}\p{N}\p{M}]*/gu);
+  const fold = word => word.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase();
+  const postings = new Map(Array.from(words(query), match => [fold(match[0]), new Map()]));
   const entries = listVaultIndex(sessionId, dataDir);
   const docs = [];
   let total = 0;
@@ -431,15 +417,17 @@ function rankedSearch(sessionId, query, limit, dataDir) {
     docs.push(doc);
     const lines = bytes.toString('utf8').split(/\r?\n/);
     for (const [i, line] of lines.entries()) {
-      let hit = false;
-      for (const term of terms(line)) {
+      let hit;
+      for (const match of words(line)) {
         doc.size++;
-        const list = postings.get(term);
+        const list = postings.get(fold(match[0]));
         if (!list) continue;
         list.set(doc, (list.get(doc) || 0) + 1);
-        hit = true;
+        hit ??= match;
       }
-      if (hit && doc.hits.length < 4) doc.hits.push({ line: i + 1, text: line.slice(0, 220) });
+      if (hit && doc.hits.length < 4) {
+        doc.hits.push({ line: i + 1, column: hit.index + 1, text: matchExcerpt(line, hit) });
+      }
     }
     total += doc.size;
   }

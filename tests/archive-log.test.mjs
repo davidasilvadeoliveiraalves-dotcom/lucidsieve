@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { recallFromVault } from '../src/core/vault.mjs';
+import { listVaultIndex, recallFromVault } from '../src/core/vault.mjs';
 
 const archivePath = fileURLToPath(new URL('../src/cli/archive-log.mjs', import.meta.url));
 
@@ -23,6 +23,30 @@ function runArchive(file, dataDir, args) {
   assert.ifError(result.error);
   return result;
 }
+
+it('summarizes passing tests without treating their titles or zero counters as failures', (t) => {
+  const { file, dataDir } = makeFixture(t);
+  const passing = Array.from({ length: 12 }, (_, i) => `✔ handles error and failed retry ${i}`);
+  const log = [...passing, 'ℹ pass 12', 'ℹ fail 0', '0 errors, 0 warnings'].join('\n');
+  fs.writeFileSync(file, log);
+  for (const args of [[], ['--exit-code', '0']]) {
+    const result = runArchive(file, dataDir, ['--session-id', 'passing', ...args]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /12 passing lines collapsed, 0 failure/);
+    assert.doesNotMatch(result.stdout, /Failures:|Key error lines:/);
+    assert.doesNotMatch(listVaultIndex('passing', dataDir)[0].summary, /^errors:/);
+  }
+});
+
+it('respects an explicit zero exit code while still detecting failures when it is omitted', (t) => {
+  const { file, dataDir } = makeFixture(t);
+  fs.writeFileSync(file, 'FAIL expected example\n');
+  const success = runArchive(file, dataDir, ['--session-id', 'success', '--exit-code', '0']);
+  assert.doesNotMatch(success.stdout, /Key error lines:/);
+  assert.doesNotMatch(listVaultIndex('success', dataDir)[0].summary, /^errors:/);
+  const unknown = runArchive(file, dataDir, ['--session-id', 'unknown']);
+  assert.match(unknown.stdout, /Key error lines:/);
+});
 
 it('archives a noisy failure and returns its diagnostic and original exit code', (t) => {
   const { file, dataDir } = makeFixture(t);

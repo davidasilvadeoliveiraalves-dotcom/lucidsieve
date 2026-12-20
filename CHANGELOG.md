@@ -1,5 +1,30 @@
 # Changelog
 
+## v6.0.0
+
+### Otimização adaptativa
+
+- O arquivo distribuído seleciona `adaptive`. Configurações existentes com `performance` mantêm a política da 5.1. No novo perfil, `expectedTurns` limita a previsão de uso futuro e `costAwarePruning: false` desativa a decisão econômica.
+- O plugin V1 e V2 resume logs na chegada e conserva o original no Vault. Em diagnósticos repetitivos, mantém as linhas únicas quando o texto agrupado cabe no limite. Leituras recentes de código ficam protegidas.
+- O motor compara cortes possíveis no histórico usando a penalidade do modelo, o tamanho dos resumos, a ocupação da janela e as recuperações recentes. O Pulse informa a última decisão. A pressão pode antecipar a poda até o gatilho efetivo de compactação.
+- O replay usa o modelo selecionado também na decisão de poda e mede o prefixo preservado. O laboratório aplica perfis conhecidos, compara as políticas da 5.1 e da 6.0, mede uma recuperação adicional e oferece `npm run lab:adaptive`.
+- No JSON de `lab:matrix`, `standard` identifica o perfil do arquivo e `profile` informa o nome resolvido. As linhas da versão anterior passam a se chamar `performance` e `performance-legacy`. Os campos `firstEpoch`, `recallTokens` e `withRecallUsd` detalham o custo simulado.
+
+Veja os [resultados e limites da simulação](README.md#resultados-do-laboratório).
+
+## v5.1.0
+
+### Confiabilidade
+
+- A poda só trata chamadas como duplicadas quando há argumentos conhecidos, saídas idênticas e sucesso nas duas execuções. Resultados diferentes continuam sujeitos às regras de arquivamento com recuperação pelo Vault.
+- O Ledger compartilha a trava de sessão do Vault para atualizar pins, arquivos, comandos e estatísticas. A função `saveLedger` rejeita cópias desatualizadas. Releia o estado com `loadLedger` antes de reaplicar a alteração.
+- Remover um pin de objetivo restaura o objetivo anterior ainda fixado ou o texto capturado do usuário, quando disponível.
+- A CLI, o plugin, os hooks e o laboratório usam o código de saída quando disponível. Títulos de testes aprovados e contadores de zero falhas deixam de gerar alertas indevidos.
+- A resolução de falhas de shell exige uma execução bem-sucedida do mesmo comando no mesmo diretório. O Ledger e a poda usam o mesmo critério.
+- O Pulse registra a ocupação estimada e o limiar efetivo na V2 mesmo em turnos sem poda. O host continua controlando a compactação na V2.
+- O campo `profile` seleciona os limites do perfil no plugin e no laboratório. Os valores explícitos de arquivos antigos continuam tendo prioridade.
+- A busca por regex ou BM25 informa a coluna e mostra o texto encontrado em linhas extensas. O recall por consulta reserva espaço para a correspondência antes de adicionar as linhas vizinhas.
+
 ## v5.0.0
 
 ### Vault e recuperação de contexto

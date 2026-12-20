@@ -55,6 +55,37 @@ describe('Lossless Vault', () => {
     }
   });
 
+  for (const mode of ['regex', 'bm25']) {
+    it(`centers ${mode} hits on the original accented text in a long line`, (t) => {
+      const dir = mkTempDir();
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const prefix = 'a\u0301 '.repeat(500);
+      const content = 'intro\r\n' + prefix + 'autenticação ' + 'z'.repeat(900);
+      storeInVault('long', { content }, dir);
+      const query = mode === 'regex' ? 'autentica..o' : 'autenticacao';
+      const hit = searchVault('long', query, { mode }, dir).results[0].hits[0];
+      assert.match(hit.text, /autenticação/);
+      assert.ok(hit.text.length <= 220);
+      assert.equal(hit.line, 2);
+      assert.equal(hit.column, prefix.length + 1);
+    });
+  }
+
+  it('keeps the actual query match within the recall budget even after long context lines', (t) => {
+    const dir = mkTempDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const line = 'x'.repeat(1000);
+    const content = line + '\n' + line + 'NEEDLE' + line + '\nend';
+    const { refId } = storeInVault('query', { content }, dir);
+    for (const maxLines of [1, 120]) {
+      const result = recallFromVault('query', refId, { query: 'NEEDLE', maxChars: 500, maxLines }, dir);
+      assert.match(result.content, /NEEDLE/);
+      assert.ok(result.content.length <= 500);
+      assert.ok(result.matchCount <= maxLines);
+      assert.ok(result.truncated);
+    }
+  });
+
   it('prunes expired session folders cleanly', () => {
     const dir = mkTempDir();
     try {

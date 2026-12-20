@@ -152,13 +152,14 @@ describe('src/lab/cost-model.mjs', () => {
 describe('src/lab/compare.mjs', () => {
   it('runs baseline, standard, and accelerated arms on identical input and reduces tokens vs baseline', () => {
     const report = runComparison({
-      turns: 16,
+      // Include an adaptive rewrite in addition to frontier-only savings.
+      turns: 36,
       outputKb: 6,
       model: 'claude-sonnet-4',
     });
 
     assert.equal(report.model, 'claude-sonnet-4');
-    assert.equal(report.turns, 16);
+    assert.equal(report.turns, 36);
     assert.ok(report.rawBaselineTokens > 5000);
     assert.equal(report.arms.length, 3);
     assert.deepEqual(
@@ -172,10 +173,10 @@ describe('src/lab/compare.mjs', () => {
     assert.equal(baseline.tokensSaved, 0);
     assert.equal(baseline.reductionPct, 0);
     assert.equal(baseline.vaultRefs, 0);
-    assert.equal(baseline.timeline.length, 16);
+    assert.equal(baseline.timeline.length, report.turns);
 
     for (const arm of [standard, accelerated]) {
-      assert.equal(arm.timeline.length, 16);
+      assert.equal(arm.timeline.length, report.turns);
       assert.ok(
         arm.finalTokens < baseline.finalTokens,
         `${arm.id} finalTokens (${arm.finalTokens}) should be < baseline (${baseline.finalTokens})`,
@@ -242,6 +243,24 @@ describe('src/lab/compare.mjs', () => {
 });
 
 describe('src/lab/replay.mjs', () => {
+  it('keeps exit codes for V1, V2 and simplified command results during replay', () => {
+    const replay = runCustomReplay({
+      messages: [
+        { tool: 'bash', command: 'demo', content: 'FAIL example', exitCode: 0 },
+        { info: { role: 'assistant' }, parts: [{
+          type: 'tool', tool: 'bash',
+          state: { status: 'completed', input: { command: 'build' }, output: 'done', metadata: { exit: 1 } },
+        }] },
+        { role: 'assistant', content: [
+          { type: 'tool-result', toolName: 'bash', args: { command: 'lint' }, result: 'done', exit_code: 2 },
+        ] },
+      ],
+    });
+    assert.match(replay.compactionBlock, /\[PASS\] `demo`/);
+    assert.match(replay.compactionBlock, /\[FAIL\] `build`/);
+    assert.match(replay.compactionBlock, /\[FAIL\] `lint`/);
+  });
+
   it('replays raw OpenCode V1 JSON messages with Vault archiving and Anti-Amnesia compaction block', () => {
     const rawV1 = buildFullLifecycleTranscript('replay-v1-test', 'claude-sonnet-4');
     const rawSnapshot = JSON.stringify(rawV1);

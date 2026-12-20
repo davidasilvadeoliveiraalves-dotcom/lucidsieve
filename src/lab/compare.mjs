@@ -1,64 +1,16 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { ACCELERATED_PRESET, DEFAULT_CONFIG, loadConfig } from '../core/config.mjs';
+import { resolveLabConfig } from '../core/config.mjs';
 import { loadLedger } from '../core/ledger.mjs';
 import { pruneMessagesInPlace } from '../core/pruner.mjs';
 import { estimateConversationTokens, estimateMessageTokens } from '../core/tokens.mjs';
+import { handleToolCall } from '../mcp/server.mjs';
 import { listVaultIndex } from '../core/vault.mjs';
 import { estimateTimelineCost, resolveModelPricing } from './cost-model.mjs';
 import { buildCustomStressTranscript } from './scenarios.mjs';
 
-function mergeDeep(base, override) {
-  if (!override || typeof override !== 'object' || Array.isArray(override)) {
-    return base;
-  }
-  const result = { ...base };
-  for (const [key, value] of Object.entries(override)) {
-    if (
-      value !== null &&
-      typeof value === 'object' &&
-      !Array.isArray(value) &&
-      base[key] !== null &&
-      typeof base[key] === 'object' &&
-      !Array.isArray(base[key])
-    ) {
-      result[key] = mergeDeep(base[key], value);
-    } else if (value !== undefined) {
-      result[key] = value;
-    }
-  }
-  return result;
-}
-
-function buildStandardBaseConfig() {
-  const loaded = loadConfig();
-  // Ensure the Standard arm always represents clean default pruning settings
-  // even if live testMode (e.g., accelerated) is active in config or env.
-  if (loaded?.testMode?.enabled && loaded?.testMode?.preset === 'accelerated') {
-    return mergeDeep(DEFAULT_CONFIG, {
-      protectedTools: loaded.protectedTools,
-      protectedFilePatterns: loaded.protectedFilePatterns,
-      defaultContextLimit: loaded.defaultContextLimit,
-      vaultRetentionDays: loaded.vaultRetentionDays,
-      testMode: { enabled: false, dryRun: false, trace: false, preset: 'none' },
-    });
-  }
-  return {
-    ...loaded,
-    compaction: { ...(loaded?.compaction || DEFAULT_CONFIG.compaction) },
-    testMode: { enabled: false, dryRun: false, trace: false, preset: 'none' },
-  };
-}
-
-function buildAcceleratedConfig(standardBase) {
-  return {
-    ...mergeDeep(standardBase, ACCELERATED_PRESET),
-    testMode: { enabled: true, dryRun: false, trace: false, preset: 'accelerated' },
-  };
-}
-
-function buildCustomArmConfig(standardBase, customConfig) {
+function buildCustomArmConfig(customConfig) {
   const { label: _ignoredLabel, ...cfgOverrides } = customConfig || {};
   if (cfgOverrides.frontierLogChars !== undefined) {
     const parsedFrontier = Number(cfgOverrides.frontierLogChars);
@@ -71,18 +23,12 @@ function buildCustomArmConfig(standardBase, customConfig) {
   if (cfgOverrides.cacheRoiGate !== undefined) {
     cfgOverrides.cacheRoiGate = Boolean(cfgOverrides.cacheRoiGate);
   }
-  const merged = mergeDeep(standardBase, cfgOverrides);
-  if (merged?.testMode?.enabled && merged?.testMode?.preset === 'accelerated') {
-    return {
-      ...mergeDeep(merged, ACCELERATED_PRESET),
-      testMode: { ...merged.testMode },
-    };
-  }
-  return merged;
+  return resolveLabConfig(cfgOverrides);
 }
 
 function extractConfigUsed(config = {}) {
   return {
+    profile: config.profile,
     hotTurns: config.hotTurns,
     cacheEpochStep: config.cacheEpochStep,
     minEpochSavingsTokens: config.minEpochSavingsTokens,
@@ -137,7 +83,26 @@ function runBaselineArm(sharedTranscript, rawBaselineTokens, modelId) {
   };
 }
 
-function runPrunerArm({ id, label, sharedTranscript, rawBaselineTokens, config, modelId }) {
+// A separate what-if run adds one cached request with a real MCP page.
+function sampleRecall(sessionId, dir, entry, length, timeline, modelId) {
+  if (!entry || !Number.isInteger(length) || length < 1) return null;
+  const tool = 'lucidsieve_vault_recall';
+  const args = { session_id: sessionId, ref_id: entry.refId, offset: 0, length: Math.min(length, 48000) };
+  const response = handleToolCall(tool, args, dir);
+  if (response.isError) throw new Error(response.content[0].text);
+  const tokens = estimateMessageTokens({
+    role: 'tool', parts: [{ type: 'tool-result', toolName: tool, args, result: response.content[0].text }],
+  });
+  const last = timeline.at(-1);
+  const withRecall = estimateTimelineCost([...timeline, {
+    cumulativeRawTokens: last.cumulativeRawTokens,
+    tokensAfter: last.tokensAfter + tokens,
+    preservedPrefixTokens: last.tokensAfter,
+  }], modelId);
+  return { tokens, extraUsd: withRecall.perTurn.at(-1).optimizedTurnUsd, totalUsd: withRecall.optimizedUsd };
+}
+
+function runPrunerArm({ id, label, sharedTranscript, rawBaselineTokens, config, modelId, recallChars }) {
   const sandboxDir = fs.mkdtempSync(path.join(os.tmpdir(), `lucidsieve-compare-${id}-`));
   const sessionId = `lab-compare-${id}`;
 
@@ -201,6 +166,7 @@ function runPrunerArm({ id, label, sharedTranscript, rawBaselineTokens, config, 
       id,
       label,
       configUsed: extractConfigUsed(config),
+      recall: sampleRecall(sessionId, sandboxDir, vaultIndex[0], recallChars, timeline, modelId),
       finalTokens,
       tokensSaved,
       reductionPct,
@@ -254,6 +220,7 @@ function selectWinner(arms) {
  * @param {number} [options.turns=18]
  * @param {number} [options.outputKb=6]
  * @param {string} [options.model='claude-sonnet-4']
+ * @param {number} [options.recallChars=0] Optional single-page recall sensitivity check.
  * @param {object|null} [options.customConfig=null]
  * @param {Array<object>|{messages: Array<object>}|null} [options.transcript=null]
  */
@@ -263,6 +230,7 @@ export function runComparison(options = {}) {
     outputKb = 6,
     model = 'claude-sonnet-4',
     customConfig = null,
+    recallChars = 0,
     transcript = null,
   } = options || {};
 
@@ -283,8 +251,8 @@ export function runComparison(options = {}) {
   }
 
   const rawBaselineTokens = estimateConversationTokens(sharedTranscript);
-  const standardBase = buildStandardBaseConfig();
-  const acceleratedCfg = buildAcceleratedConfig(standardBase);
+  const standardBase = resolveLabConfig();
+  const acceleratedCfg = resolveLabConfig({ profile: 'accelerated' });
 
   const arms = [
     runBaselineArm(sharedTranscript, rawBaselineTokens, resolvedModel.id),
@@ -295,6 +263,7 @@ export function runComparison(options = {}) {
       rawBaselineTokens,
       config: standardBase,
       modelId: resolvedModel.id,
+      recallChars,
     }),
     runPrunerArm({
       id: 'accelerated',
@@ -303,6 +272,7 @@ export function runComparison(options = {}) {
       rawBaselineTokens,
       config: acceleratedCfg,
       modelId: resolvedModel.id,
+      recallChars,
     }),
   ];
 
@@ -315,8 +285,9 @@ export function runComparison(options = {}) {
           : 'LucidSieve Custom',
         sharedTranscript,
         rawBaselineTokens,
-        config: buildCustomArmConfig(standardBase, customConfig),
+        config: buildCustomArmConfig(customConfig),
         modelId: resolvedModel.id,
+        recallChars,
       }),
     );
   }

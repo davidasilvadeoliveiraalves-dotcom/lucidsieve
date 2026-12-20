@@ -10,12 +10,28 @@ export const DEDUP_STUB_PREFIX = '[LucidSieve Dedup';
 // eslint-disable-next-line no-control-regex
 const ANSI_REGEX = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 
-const ERROR_LINE_REGEX = /(error|err!|exception|traceback|fatal|\bfail\b|failed|assertionerror|syntaxerror|typeerror|referenceerror|ts\d{4}|cannot find|command exited|exit code [1-9])/i;
+const ERROR_LINE_REGEX = /\b(?:\w*error|errors|exception|traceback|fatal|fail(?:ed|ures?)?|ts\d{4}|cannot find)\b|err!|(?:exit code|command exited with code)\s*[:=]?\s*-?[1-9]/i;
 const SYMBOL_LINE_REGEX = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|const|let|def|fn|struct|enum|pub\s+fn|module\.exports)\s+([A-Za-z0-9_$]+)/;
-const PASS_TEST_LINE_REGEX = /(?:^\s*(?:✔|✓|PASS\b|ok\s+\d+|test\s+\S+\s+\.\.\.\s*ok\b|\[test\s+\d+\]\s+PASS\b)|\bPASSED\b)/i;
-const FAIL_TEST_LINE_REGEX = /(?:^\s*(?:✖|✕|✗|FAIL\b|FAILED\b|not ok\b|test\s+\S+\s+\.\.\.\s*FAILED\b)|\bFAILED\b)/i;
+const PASS_TEST_LINE_REGEX = /^\s*(?:✔|✓|PASS\b|ok\s+\d+|test\s+\S+\s+\.\.\.\s*ok\b|\[test\s+\d+\]\s+PASS\b)/i;
+const FAIL_TEST_LINE_REGEX = /^\s*(?:✖|✕|✗|not ok\b)/i;
+const ZERO_COUNTERS = /\b(?:0\s+(?:errors?|failures?|failed)|(?:errors?|failures?|failed|fail)\s*[:=]?\s*0)\b/gi;
 
-export function distillTestOutput(lines) {
+function isFailureLine(line) {
+  if (PASS_TEST_LINE_REGEX.test(line) || /^\s*(?:▶|# Subtest:)/.test(line)) return false;
+  if (FAIL_TEST_LINE_REGEX.test(line)) return true;
+  return ERROR_LINE_REGEX.test(line.replace(ZERO_COUNTERS, ''));
+}
+
+export function extractExitCode(result) {
+  const code = result?.exitCode ?? result?.exit_code ?? result?.metadata?.exit;
+  return Number.isInteger(code) || (typeof code === 'string' && /^-?\d+$/.test(code)) ? Number(code) : undefined;
+}
+
+export function firstFailureLine(text) {
+  return stripAnsiAndProgress(text).split('\n').find(isFailureLine);
+}
+
+export function distillTestOutput(lines, exitCode) {
   if (!Array.isArray(lines) || lines.length < 10) return null;
   let passCount = 0;
   let failCount = 0;
@@ -24,14 +40,14 @@ export function distillTestOutput(lines) {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (!line || !line.trim()) continue;
-    if (FAIL_TEST_LINE_REGEX.test(line) || ERROR_LINE_REGEX.test(line)) {
+    if (exitCode !== 0 && isFailureLine(line)) {
       failCount++;
       const from = Math.max(0, i - 4);
       const to = Math.min(lines.length - 1, i + 4);
       for (let j = from; j <= to; j++) {
         if (lines[j].trim()) failIndices.add(j);
       }
-    } else if (PASS_TEST_LINE_REGEX.test(line)) {
+    } else if (PASS_TEST_LINE_REGEX.test(line) || /\bpassed\b/i.test(line)) {
       passCount++;
     }
   }
@@ -187,7 +203,7 @@ export function collapseDuplicateLines(text) {
   return out.join('\n');
 }
 
-export function extractSignalSummary(tool, content, target = '') {
+export function extractSignalSummary(tool, content, target = '', exitCode) {
   const cleaned = collapseDuplicateLines(content);
   const lines = cleaned.split('\n').filter((l) => l.trim().length > 0);
   const lowerTool = String(tool || '').toLowerCase();
@@ -206,7 +222,7 @@ export function extractSignalSummary(tool, content, target = '') {
   }
 
   if (lowerTool === 'bash' || lowerTool === 'shell' || lowerTool === 'run_command') {
-    const errorHits = lines.filter((l) => ERROR_LINE_REGEX.test(l)).slice(0, 3);
+    const errorHits = exitCode === 0 ? [] : lines.filter(isFailureLine).slice(0, 3);
     if (errorHits.length > 0) {
       return `errors: ${errorHits.map((e) => e.trim().slice(0, 90)).join(' | ')}`;
     }
@@ -229,6 +245,7 @@ export function buildVaultStub({
   content = '',
   reason = 'archived',
   isError = false,
+  exitCode,
 }) {
   const cleaned = collapseDuplicateLines(content);
   const lines = cleaned.split('\n');
@@ -248,7 +265,7 @@ export function buildVaultStub({
   }
 
   if (reason === 'resolved-error') {
-    const errorLines = lines.filter((l) => ERROR_LINE_REGEX.test(l)).slice(0, 3);
+    const errorLines = exitCode === 0 ? [] : lines.filter(isFailureLine).slice(0, 3);
     if (errorLines.length > 0) {
       parts.push(`Resolved error headline: ${errorLines.map((l) => l.trim().slice(0, 140)).join(' ; ')}`);
     }
@@ -277,7 +294,7 @@ export function buildVaultStub({
   }
 
   if (isError || lowerTool === 'bash' || lowerTool === 'shell' || lowerTool === 'run_command') {
-    const testDigest = distillTestOutput(lines);
+    const testDigest = distillTestOutput(lines, exitCode);
     if (testDigest) {
       parts.push(testDigest.summaryLine);
       if (testDigest.failContextLines.length > 0) {
@@ -290,7 +307,7 @@ export function buildVaultStub({
       return parts.join('\n');
     }
 
-    const errorLines = lines.filter((l) => ERROR_LINE_REGEX.test(l)).slice(0, 6);
+    const errorLines = exitCode === 0 ? [] : lines.filter(isFailureLine).slice(0, 6);
     if (errorLines.length > 0) {
       parts.push(`Key error lines:\n${errorLines.map((l) => '  ' + l.trim().slice(0, 160)).join('\n')}`);
       const firstError = lines.indexOf(errorLines[0]);
@@ -344,7 +361,7 @@ export function buildVaultStub({
 export function buildDedupStub({ tool, target = '', latestRefId = null }) {
   const targetStr = target ? ` ${target}` : '';
   const refHint = latestRefId ? ` (vault #${latestRefId})` : '';
-  return `${DEDUP_STUB_PREFIX} | ${tool}${targetStr} | identical call already present in a newer turn${refHint}]`;
+  return `${DEDUP_STUB_PREFIX} | ${tool}${targetStr} | identical result in a newer turn${refHint}]`;
 }
 
 export function buildWriteInputStub({
@@ -376,21 +393,28 @@ export function buildWriteInputStub({
 
 export function buildHotTrimStub({
   refId,
+  foldedLines,
   tool,
   target = '',
   content = '',
   isError = false,
+  exitCode,
 }) {
   const rawText = typeof content === 'string' ? content : String(content ?? '');
   const totalLines = rawText ? rawText.split(/\r?\n/).length : 0;
-  const cleaned = collapseDuplicateLines(rawText);
-  const lines = cleaned.split('\n');
   const headerTarget = target ? ` ${target}` : '';
 
   const parts = [
     `${VAULT_STUB_PREFIX}${refId} | ${tool}${headerTarget} | ${totalLines} lines | hot-trim]`,
   ];
 
+  if (foldedLines !== undefined) {
+    parts.push(foldedLines, `Recall full output: lucidsieve_vault_recall(ref_id="${refId}")`);
+    return parts.join('\n');
+  }
+
+  const cleaned = collapseDuplicateLines(rawText);
+  const lines = cleaned.split('\n');
   const lowerTool = String(tool || '').toLowerCase();
   if (lowerTool === 'grep' || lowerTool === 'glob' || lowerTool === 'search') {
     const searchDigest = distillSearchOutput(lines);
@@ -403,7 +427,7 @@ export function buildHotTrimStub({
   }
 
   const testDigest = (lowerTool === 'bash' || lowerTool === 'shell' || lowerTool === 'run_command')
-    ? distillTestOutput(lines)
+    ? distillTestOutput(lines, exitCode)
     : null;
   if (testDigest) {
     parts.push(testDigest.summaryLine);
@@ -429,7 +453,7 @@ export function buildHotTrimStub({
     }
   }
 
-  const errorLines = lines.filter((l) => ERROR_LINE_REGEX.test(l)).slice(0, 10);
+  const errorLines = exitCode === 0 ? [] : lines.filter(isFailureLine).slice(0, 10);
   if (errorLines.length > 0) {
     parts.push(`Key error lines:\n${errorLines.map((l) => '  ' + l.trim().slice(0, 160)).join('\n')}`);
   } else if (isError) {

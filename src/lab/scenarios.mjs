@@ -19,9 +19,9 @@ export const LAB_SCENARIOS = [
     name: 'Estabilidade de Prompt Cache (Épocas)',
     category: 'Cache',
     description:
-      'Avança turno a turno por 16 turnos medindo quantas vezes o prefixo ficou 100% congelado para preservar Prompt Cache vs. quantas épocas avançaram.',
+      'Mede a preservação do prefixo e o avanço das épocas em 20 turnos de leitura.',
     defaultOptions: {
-      turns: 16,
+      turns: 20,
       hotTurns: 4,
       cacheEpochStep: 4,
       maxOldToolOutputChars: 1200,

@@ -159,7 +159,8 @@ test('Cache simulator charges only the rewritten suffix',()=>{
 });
 
 test('Economic gate defers expensive epochs without writing the Vault',()=>{
-  const {arms}=runComparison({turns:16,customConfig:{costAwarePruning:true,expectedTurns:0}});
+  const {arms}=runComparison({turns:36,customConfig:{profile:'performance',costAwarePruning:true,expectedTurns:0}});
+  assert.ok(arms[1].timeline.some(t=>t.costDecision?.due && !t.costDecision.profitable && !t.epochAdvanced));
   assert.ok(arms[3].timeline.some(t=>t.costDecision?.due && !t.costDecision.profitable && !t.epochAdvanced));
   assert.equal(arms[3].vaultRefs,0);
   assert.ok(arms[1].timeline.some(t=>t.epochAdvanced && t.preservedPrefixTokens>0));

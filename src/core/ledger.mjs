@@ -1,49 +1,22 @@
-import crypto from 'crypto';
+import { createHash } from 'node:crypto';
 import fs from 'fs';
 import path from 'path';
 import { getDataDir, getSessionDir, sanitizeSessionId } from './config.mjs';
+import { extractExitCode, firstFailureLine } from './noise-trimmer.mjs';
+import { atomicWrite, withLock } from './session-storage.mjs';
 
 const LEDGER_FILENAME = 'ledger.json';
 const MAX_PINS = 40;
 const MAX_COMMANDS = 10;
 const MAX_ERRORS = 5;
-const LEDGER_CACHE_MAX = 64;
-const ledgerCache = new Map();
-
-function cloneFilesTouched(obj) {
-  const out = {};
-  if (obj && typeof obj === 'object') {
-    for (const [k, v] of Object.entries(obj)) {
-      out[k] = v && typeof v === 'object' ? { ...v } : v;
-    }
-  }
-  return out;
-}
-
-function cloneLedger(ledger) {
-  return {
-    ...ledger,
-    stats: { ...(ledger.stats || {}) },
-    pins: Array.isArray(ledger.pins) ? ledger.pins.map((p) => ({ ...p })) : [],
-    filesTouched: cloneFilesTouched(ledger.filesTouched),
-    verifiedCommands: Array.isArray(ledger.verifiedCommands) ? ledger.verifiedCommands.map((c) => ({ ...c })) : [],
-    activeErrors: Array.isArray(ledger.activeErrors) ? ledger.activeErrors.map((e) => ({ ...e })) : [],
-  };
-}
-
-function setCachedLedger(filePath, mtimeMs, size, ledger) {
-  if (ledgerCache.size >= LEDGER_CACHE_MAX) {
-    const oldest = ledgerCache.keys().next().value;
-    ledgerCache.delete(oldest);
-  }
-  ledgerCache.set(filePath, { mtimeMs, size, ledger: cloneLedger(ledger) });
-}
 
 function createEmptyLedger(sessionId) {
   return {
     version: 1,
+    revision: 0,
     sessionId: sanitizeSessionId(sessionId),
     objective: '',
+    capturedObjective: '',
     pins: [],
     filesTouched: {},
     verifiedCommands: [],
@@ -58,7 +31,7 @@ function createEmptyLedger(sessionId) {
       lastCompactionAt: 0,
       lastCompactionTurn: 0,
       lastEstimatedTokens: 0,
-      lastContextLimit: 200000,
+      lastContextLimit: null,
     },
     updatedAt: new Date().toISOString(),
   };
@@ -68,61 +41,67 @@ function getLedgerPath(sessionId, dataDir = getDataDir()) {
   return path.resolve(getSessionDir(sessionId, dataDir), LEDGER_FILENAME);
 }
 
-export function loadLedger(sessionId, dataDir = getDataDir()) {
-  const cleanId = sanitizeSessionId(sessionId);
-  const filePath = getLedgerPath(cleanId, dataDir);
+function readLedger(sessionId, dataDir) {
+  const base = createEmptyLedger(sessionId);
+  let parsed;
   try {
-    const stat = fs.statSync(filePath);
-    const cached = ledgerCache.get(filePath);
-    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-      return cloneLedger(cached.ledger);
-    }
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    if (parsed && typeof parsed === 'object') {
-      const base = createEmptyLedger(cleanId);
-      const normalized = {
-        ...base,
-        ...parsed,
-        stats: { ...base.stats, ...(parsed.stats || {}) },
-        pins: Array.isArray(parsed.pins) ? parsed.pins : [],
-        filesTouched: parsed.filesTouched && typeof parsed.filesTouched === 'object' ? parsed.filesTouched : {},
-        verifiedCommands: Array.isArray(parsed.verifiedCommands) ? parsed.verifiedCommands : [],
-        activeErrors: Array.isArray(parsed.activeErrors) ? parsed.activeErrors : [],
-      };
-      setCachedLedger(filePath, stat.mtimeMs, stat.size, normalized);
-      return cloneLedger(normalized);
-    }
+    parsed = JSON.parse(fs.readFileSync(getLedgerPath(sessionId, dataDir), 'utf8'));
   } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      ledgerCache.delete(filePath);
-    }
-    // Fall back to fresh ledger
+    if (err.code === 'ENOENT') return base;
+    throw err;
   }
-  return createEmptyLedger(cleanId);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid LucidSieve ledger for session ' + base.sessionId);
+  }
+  const pins = Array.isArray(parsed.pins) ? parsed.pins : [];
+  // In 5.0 a pin replaced the captured text. Never restore that pin as a user message.
+  const wasPinned = pins.some(p => p.category === 'objective' && p.value === parsed.objective);
+  return {
+    ...base,
+    ...parsed,
+    capturedObjective: parsed.capturedObjective ?? (wasPinned ? '' : parsed.objective || ''),
+    stats: { ...base.stats, ...parsed.stats },
+    pins,
+    filesTouched: parsed.filesTouched || {},
+    verifiedCommands: Array.isArray(parsed.verifiedCommands) ? parsed.verifiedCommands : [],
+    activeErrors: Array.isArray(parsed.activeErrors) ? parsed.activeErrors : [],
+  };
+}
+
+export function loadLedger(sessionId, dataDir = getDataDir()) {
+  try {
+    return readLedger(sessionId, dataDir);
+  } catch {
+    // Read-only consumers can still render a block if the ledger needs repair.
+    return createEmptyLedger(sessionId);
+  }
+}
+
+function updateLedger(sessionId, dataDir, mutate) {
+  const dir = getSessionDir(sessionId, dataDir);
+  return withLock(dir, () => {
+    const ledger = readLedger(sessionId, dataDir);
+    if (mutate(ledger) === false) return ledger;
+    ledger.revision++;
+    ledger.updatedAt = new Date().toISOString();
+    fs.mkdirSync(dir, { recursive: true });
+    atomicWrite(getLedgerPath(sessionId, dataDir), JSON.stringify(ledger, null, 2));
+    return ledger;
+  });
 }
 
 export function saveLedger(sessionId, ledger, dataDir = getDataDir()) {
-  const cleanId = sanitizeSessionId(sessionId);
-  const filePath = getLedgerPath(cleanId, dataDir);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  ledger.updatedAt = new Date().toISOString();
-  const payload = JSON.stringify(ledger, null, 2);
-  const rand = crypto.randomBytes(3).toString('hex');
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${rand}.tmp`;
-  fs.writeFileSync(tmpPath, payload, 'utf8');
-  try {
-    fs.renameSync(tmpPath, filePath);
-  } catch {
-    fs.writeFileSync(filePath, payload, 'utf8');
-    try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }
-  }
-  try {
-    const stat = fs.statSync(filePath);
-    setCachedLedger(filePath, stat.mtimeMs, stat.size, ledger);
-  } catch {
-    ledgerCache.delete(filePath);
-  }
-  return ledger;
+  const saved = updateLedger(sessionId, dataDir, current => {
+    if (current.revision !== (ledger.revision ?? 0)) {
+      throw new Error('Stale ledger. Reload the session before saving.');
+    }
+    Object.assign(current, ledger);
+  });
+  return Object.assign(ledger, saved);
+}
+
+function refreshObjective(ledger) {
+  ledger.objective = ledger.pins.findLast(p => p.category === 'objective')?.value ?? ledger.capturedObjective;
 }
 
 export function pinAnchor(sessionId, { category = 'decision', key, value }, dataDir = getDataDir()) {
@@ -133,31 +112,16 @@ export function pinAnchor(sessionId, { category = 'decision', key, value }, data
     return { ok: false, error: 'Both "key" and "value" are required to pin an anchor.' };
   }
 
-  const ledger = loadLedger(sessionId, dataDir);
-  if (cleanCat === 'objective') {
-    ledger.objective = cleanVal;
-  }
-
-  const idx = ledger.pins.findIndex(
-    (p) => p.category === cleanCat && p.key.toLowerCase() === cleanKey.toLowerCase(),
-  );
-  const entry = {
-    category: cleanCat,
-    key: cleanKey,
-    value: cleanVal,
-    updatedAt: new Date().toISOString(),
-  };
-
-  if (idx >= 0) {
-    ledger.pins[idx] = entry;
-  } else {
-    ledger.pins.push(entry);
-    if (ledger.pins.length > MAX_PINS) {
-      ledger.pins.splice(0, ledger.pins.length - MAX_PINS);
-    }
-  }
-
-  saveLedger(sessionId, ledger, dataDir);
+  const entry = { category: cleanCat, key: cleanKey, value: cleanVal, updatedAt: new Date().toISOString() };
+  const ledger = updateLedger(sessionId, dataDir, current => {
+    const idx = current.pins.findIndex(
+      p => p.category === cleanCat && p.key.toLowerCase() === cleanKey.toLowerCase(),
+    );
+    if (idx >= 0) current.pins.splice(idx, 1);
+    current.pins.push(entry);
+    if (current.pins.length > MAX_PINS) current.pins.splice(0, current.pins.length - MAX_PINS);
+    refreshObjective(current);
+  });
   return { ok: true, pin: entry, totalPins: ledger.pins.length };
 }
 
@@ -168,15 +132,15 @@ export function unpinAnchor(sessionId, { category, key }, dataDir = getDataDir()
     return { ok: false, error: '"key" is required to unpin an anchor.' };
   }
 
-  const ledger = loadLedger(sessionId, dataDir);
-  const before = ledger.pins.length;
-  ledger.pins = ledger.pins.filter((p) => {
-    const keyMatch = p.key.toLowerCase() === cleanKey;
-    const catMatch = cleanCat ? p.category === cleanCat : true;
-    return !(keyMatch && catMatch);
+  let removed = 0;
+  const ledger = updateLedger(sessionId, dataDir, current => {
+    const before = current.pins.length;
+    current.pins = current.pins.filter(p =>
+      p.key.toLowerCase() !== cleanKey || (cleanCat && p.category !== cleanCat));
+    removed = before - current.pins.length;
+    if (!removed) return false;
+    refreshObjective(current);
   });
-  const removed = before - ledger.pins.length;
-  saveLedger(sessionId, ledger, dataDir);
   return { ok: true, removed, totalPins: ledger.pins.length };
 }
 
@@ -225,26 +189,34 @@ export function extractCommandFromArgs(args) {
   return '';
 }
 
-function looksLikeFailure(outputText, isError) {
-  if (isError) return true;
-  if (typeof outputText !== 'string') return false;
-  return /(exit code [1-9]|command exited with code [1-9]|FAIL\b|AssertionError|TypeError:|SyntaxError:|ReferenceError:|ERR!|error TS\d{4})/i.test(
-    outputText,
-  );
+export function commandKey(args, defaultCwd = '') {
+  const command = extractCommandFromArgs(args);
+  if (!command) return null;
+  const cwd = args.cwd ?? args.workdir ?? args.workDir ?? args.working_directory ?? args.workingDirectory ?? defaultCwd;
+  // Keep the full command out of the persisted error record, including long arguments.
+  return createHash('sha256').update(JSON.stringify([cwd, command])).digest('hex');
 }
 
 export function recordToolObservation(sessionId, observation, dataDir = getDataDir()) {
-  const { tool, args, output, isError = false, refId = null } = observation || {};
+  const { tool, args, output, isError = false, refId = null, cwd } = observation || {};
   const lowerTool = String(tool || '').toLowerCase();
   if (!lowerTool) return null;
+  const writes = ['write', 'edit', 'apply_patch', 'patch', 'write_file', 'edit_file'].includes(lowerTool);
+  const filePaths = writes ? extractAllTargetPathsFromArgs(args) : [];
+  const shell = ['bash', 'shell', 'run_command'].includes(lowerTool);
+  const exitCode = extractExitCode(observation);
+  if (!shell && !isError && !exitCode && !filePaths.length) return loadLedger(sessionId, dataDir);
 
-  const ledger = loadLedger(sessionId, dataDir);
-  let dirty = false;
-  const now = new Date().toISOString();
+  const cmd = shell ? extractCommandFromArgs(args) : '';
+  const check = cmd ? commandKey(args, cwd) : undefined;
+  const outStr = typeof output === 'string' ? output : JSON.stringify(output ?? '');
+  const errorLine = shell && exitCode !== 0 ? firstFailureLine(outStr) : undefined;
+  const failed = isError || (exitCode != null ? exitCode !== 0 : Boolean(errorLine));
+  const firstLine = cmd ? outStr.split(/\r?\n/).find(line => line.trim()) : '';
+  if (!cmd && !filePaths.length && !failed) return loadLedger(sessionId, dataDir);
 
-  // 1. Track mutated files automatically (including all files in multi-file patches)
-  if (['write', 'edit', 'apply_patch', 'patch', 'write_file', 'edit_file'].includes(lowerTool)) {
-    const filePaths = extractAllTargetPathsFromArgs(args);
+  return updateLedger(sessionId, dataDir, ledger => {
+    const now = new Date().toISOString();
     for (const filePath of filePaths) {
       const prev = ledger.filesTouched[filePath];
       ledger.filesTouched[filePath] = {
@@ -252,75 +224,37 @@ export function recordToolObservation(sessionId, observation, dataDir = getDataD
         count: (prev?.count || 0) + 1,
         lastAt: now,
       };
-      dirty = true;
     }
-  }
 
-  // 2. Track shell/bash commands and active errors
-  if (['bash', 'shell', 'run_command'].includes(lowerTool)) {
-    const cmd = extractCommandFromArgs(args);
-    const outStr = typeof output === 'string' ? output : JSON.stringify(output ?? '');
-    const failed = looksLikeFailure(outStr, isError);
     if (cmd) {
-      const firstLine = outStr.split(/\r?\n/).find((l) => l.trim()) || '';
       ledger.verifiedCommands.push({
         command: cmd.slice(0, 140),
         ok: !failed,
-        summary: firstLine.trim().slice(0, 140),
+        summary: firstLine?.trim().slice(0, 140) || '',
         refId: refId || undefined,
         at: now,
       });
-      if (ledger.verifiedCommands.length > MAX_COMMANDS) {
-        ledger.verifiedCommands.splice(0, ledger.verifiedCommands.length - MAX_COMMANDS);
-      }
-      dirty = true;
+      ledger.verifiedCommands = ledger.verifiedCommands.slice(-MAX_COMMANDS);
     }
 
     if (failed) {
-      const errLine =
-        outStr
-          .split(/\r?\n/)
-          .find((l) => /(error|fail|exception|traceback|ts\d{4}|exit code)/i.test(l)) ||
-        outStr.slice(0, 180);
       ledger.activeErrors.push({
         source: cmd ? cmd.slice(0, 80) : lowerTool,
-        message: errLine.trim().slice(0, 200),
+        check,
+        message: (errorLine || outStr).trim().slice(0, 200),
         refId: refId || undefined,
         at: now,
       });
-      if (ledger.activeErrors.length > MAX_ERRORS) {
-        ledger.activeErrors.splice(0, ledger.activeErrors.length - MAX_ERRORS);
-      }
-      dirty = true;
-    } else if (ledger.activeErrors.length > 0 && cmd) {
-      // A passing test/build/check command clears older active errors from matching tooling
-      if (/(test|build|check|lint|tsc|vitest|jest|pytest|cargo|go test|bun test)/i.test(cmd)) {
-        ledger.activeErrors = [];
-        dirty = true;
-      }
+      ledger.activeErrors = ledger.activeErrors.slice(-MAX_ERRORS);
+    } else if (check) {
+      ledger.activeErrors = ledger.activeErrors.filter(error => error.check !== check);
     }
-  } else if (isError) {
-    const outStr = typeof output === 'string' ? output : JSON.stringify(output ?? '');
-    ledger.activeErrors.push({
-      source: lowerTool,
-      message: outStr.trim().slice(0, 200),
-      refId: refId || undefined,
-      at: now,
-    });
-    if (ledger.activeErrors.length > MAX_ERRORS) {
-      ledger.activeErrors.splice(0, ledger.activeErrors.length - MAX_ERRORS);
-    }
-    dirty = true;
-  }
-
-  if (dirty) saveLedger(sessionId, ledger, dataDir);
-  return ledger;
+  });
 }
 
 export function captureObjectiveFromMessages(sessionId, messages, dataDir = getDataDir()) {
   if (!Array.isArray(messages) || messages.length === 0) return;
-  const ledger = loadLedger(sessionId, dataDir);
-  if (ledger.objective && ledger.objective.trim().length > 0) return;
+  if (loadLedger(sessionId, dataDir).capturedObjective) return;
 
   for (const msg of messages) {
     const role = msg?.info?.role || msg?.role;
@@ -339,15 +273,20 @@ export function captureObjectiveFromMessages(sessionId, messages, dataDir = getD
       if (!text) continue;
       // Ignore injected bootstrap blocks (e.g. superpowers)
       if (text.startsWith('<EXTREMELY_IMPORTANT>') || text.startsWith('<lucidsieve-')) continue;
-      ledger.objective = text.slice(0, 600);
-      saveLedger(sessionId, ledger, dataDir);
+      updateLedger(sessionId, dataDir, ledger => {
+        if (ledger.capturedObjective) return false;
+        ledger.capturedObjective = text.slice(0, 600);
+        refreshObjective(ledger);
+      });
       return;
     }
   }
 }
 
 export function updateLedgerStats(sessionId, patch, dataDir = getDataDir()) {
-  const ledger = loadLedger(sessionId, dataDir);
-  ledger.stats = { ...ledger.stats, ...patch };
-  return saveLedger(sessionId, ledger, dataDir);
+  return updateLedger(sessionId, dataDir, ledger => {
+    const changes = typeof patch === 'function' ? patch(ledger.stats) : patch;
+    if (Object.keys(changes).every(key => ledger.stats[key] === changes[key])) return false;
+    Object.assign(ledger.stats, changes);
+  });
 }

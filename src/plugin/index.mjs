@@ -38,7 +38,7 @@ import {
   extractTargetPathFromArgs,
   recordToolObservation,
 } from '../core/ledger.mjs';
-import { extractSignalSummary, isAlreadyDistilled } from '../core/noise-trimmer.mjs';
+import { extractExitCode, extractSignalSummary, isAlreadyDistilled } from '../core/noise-trimmer.mjs';
 import { pruneMessagesInPlace } from '../core/pruner.mjs';
 import { appendTraceEvent } from '../core/trace.mjs';
 import { pruneExpiredVaultSessions, storeInVault } from '../core/vault.mjs';
@@ -192,6 +192,12 @@ function createHostModelLimitResolver() {
   return { ingest, refreshFromClient, lookup };
 }
 
+function toolOutputText(result) {
+  if (typeof result === 'string') return result;
+  return [result?.output, result?.result, result?.error, result?.error?.message]
+    .find(value => typeof value === 'string' && value.length) || '';
+}
+
 function resolveSessionIdFromMessages(input, messages, directory) {
   if (input?.sessionID) return sanitizeSessionId(input.sessionID);
   if (Array.isArray(messages)) {
@@ -251,15 +257,9 @@ export const LucidSievePlugin = async ({ client, directory, configOverride } = {
         touchActiveSession(sessionId, { directory }, dataDir);
 
         const args = input?.args || output?.args || {};
-        const rawOut =
-          typeof output?.output === 'string'
-            ? output.output
-            : typeof output?.result === 'string'
-              ? output.result
-              : typeof output === 'string'
-                ? output
-                : '';
-        const isError = Boolean(output?.error || output?.isError);
+        const rawOut = toolOutputText(output);
+        const exitCode = extractExitCode(output);
+        const isError = Boolean(output?.error || output?.isError || output?.is_error);
         const target = extractTargetPathFromArgs(args);
 
         let refId = null;
@@ -276,7 +276,7 @@ export const LucidSievePlugin = async ({ client, directory, configOverride } = {
               {
                 tool: toolName,
                 target,
-                summary: extractSignalSummary(toolName, rawOut, target),
+                summary: extractSignalSummary(toolName, rawOut, target, exitCode),
                 content: rawOut,
               },
               dataDir,
@@ -288,7 +288,7 @@ export const LucidSievePlugin = async ({ client, directory, configOverride } = {
         if (!isDryRun) {
           recordToolObservation(
             sessionId,
-            { tool: toolName, args, output: rawOut, isError, refId },
+            { tool: toolName, args, output: rawOut, isError, exitCode, refId, cwd: directory },
             dataDir,
           );
         }
@@ -535,6 +535,15 @@ async function setup(ctx) {
         hostLimit,
       });
 
+      const decision = evaluateCompactionNeed(sessionId, {
+        estimatedTokens: pruneResult.estimatedTokensAfter,
+        modelId: modelMeta.modelID,
+        providerID: modelMeta.providerID,
+        hostLimit,
+        turnCount: event.messages.length,
+        dryRun: isDryRun,
+      }, config, dataDir);
+
       if (!isDryRun && hookName === 'compaction') {
         const block = buildCompactionBlock(sessionId, config, dataDir, ctx.directory);
         const alreadyPresent = event.messages.some(
@@ -558,6 +567,9 @@ async function setup(ctx) {
           sessionId,
           {
             hook: `v2.session.${hookName}`,
+            tokensBefore: pruneResult.estimatedTokensBefore,
+            tokensAfter: pruneResult.estimatedTokensAfter,
+            compaction: decision,
             dryRun: isDryRun,
             durationMs: Date.now() - startedAt,
             turns: event.messages.length,
@@ -597,14 +609,10 @@ async function setup(ctx) {
           if (!toolName || isDryRun) return;
           const sessionId = sanitizeSessionId(event?.sessionID || projectSessionId(ctx.directory));
           const args = event?.args || event?.input || {};
-          const rawOut =
-            typeof event?.output === 'string'
-              ? event.output
-              : typeof event?.result === 'string'
-                ? event.result
-                : '';
-          const isError = Boolean(event?.error || event?.isError);
-          recordToolObservation(sessionId, { tool: toolName, args, output: rawOut, isError }, dataDir);
+          const rawOut = toolOutputText(event);
+          const isError = Boolean(event?.error || event?.isError || event?.is_error);
+          const exitCode = extractExitCode(event);
+          recordToolObservation(sessionId, { tool: toolName, args, output: rawOut, isError, exitCode, cwd: ctx.directory }, dataDir);
         } catch (err) {
           console.error('[lucidsieve] V2 tool.hook(after) error:', err);
         }

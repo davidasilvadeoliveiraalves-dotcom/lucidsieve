@@ -84,6 +84,8 @@ async function execFullLifecycle(sandboxDir, options = {}) {
     minEpochSavingsTokens: Number(options.minEpochSavingsTokens) || 1000,
     maxOldToolOutputChars: Number(options.maxOldToolOutputChars) || 1400,
     maxImmediateVaultChars: 6000,
+    // Keep the failed trace intact until its successful retry exercises Rule 3.
+    frontierNoiseClean: false,
     testMode: { enabled: true, dryRun: false, trace: true, preset: options.accelerated ? 'accelerated' : 'none' },
   });
 
@@ -284,7 +286,7 @@ async function execFullLifecycle(sandboxDir, options = {}) {
 
 async function execCacheStability(sandboxDir, options = {}) {
   const sessionId = 'lab-cache-stability';
-  const turns = Math.max(10, Math.min(40, Number(options.turns) || 16));
+  const turns = Math.max(10, Math.min(40, Number(options.turns) || 20));
   const hotTurns = Math.max(2, Number(options.hotTurns) || 4);
   const cacheEpochStep = Math.max(2, Number(options.cacheEpochStep) || 4);
   const cfg = resolveEffectiveConfig({
@@ -614,6 +616,9 @@ async function execWriteAndHotTrim(sandboxDir, options = {}) {
   const cfg = resolveEffectiveConfig({
     hotTurns,
     cacheEpochStep,
+    // Exercise write archiving independently of session length and provider prices.
+    costAwarePruning: false,
+    cacheRoiGate: false,
     minEpochSavingsTokens: 1200,
     maxWriteInputChars,
     maxHotToolOutputChars,
@@ -1026,6 +1031,7 @@ export function getLiveTestModeStatus(configPath = DEFAULT_CONFIG_PATH, dataDir 
     dataDir,
     testMode: cfg.testMode,
     effectiveSettings: {
+      profile: cfg.profile,
       hotTurns: cfg.hotTurns,
       cacheEpochStep: cfg.cacheEpochStep,
       maxOldToolOutputChars: cfg.maxOldToolOutputChars,
@@ -1039,6 +1045,7 @@ export function getLiveTestModeStatus(configPath = DEFAULT_CONFIG_PATH, dataDir 
 }
 
 const SAFE_TUNING_SPECS = new Map([
+  ['profile', { type: 'profile' }],
   ['hotTurns', { type: 'number', min: 1, max: 100 }],
   ['cacheEpochStep', { type: 'number', min: 1, max: 100 }],
   ['minEpochSavingsTokens', { type: 'number', min: 0, max: 1000000 }],
@@ -1072,6 +1079,10 @@ export function applyConfigPreset(patch, configPath = DEFAULT_CONFIG_PATH) {
     const val = patch[key];
     if (val === undefined || val === null || val === '') continue;
 
+    if (spec.type === 'profile') {
+      if (['adaptive', 'performance', 'accelerated', 'balanced'].includes(val)) applied[key] = val;
+      continue;
+    }
     if (spec.type === 'boolean') {
       if (typeof val === 'boolean') {
         applied[key] = val;

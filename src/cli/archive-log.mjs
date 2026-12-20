@@ -22,7 +22,7 @@ function main() {
     ({ values } = parseArgs({
       options: {
         file: { type: 'string' },
-        'exit-code': { type: 'string', default: '0' },
+        'exit-code': { type: 'string' },
         target: { type: 'string' },
         'session-id': { type: 'string' },
         help: { type: 'boolean', short: 'h' },
@@ -33,8 +33,9 @@ function main() {
       return 0;
     }
 
-    exitCode = Number(values['exit-code']);
-    if (!/^-?\d+$/.test(values['exit-code']) || exitCode < -2147483648 || exitCode > 2147483647) {
+    const rawCode = values['exit-code'] ?? '0';
+    exitCode = Number(rawCode);
+    if (!/^-?\d+$/.test(rawCode) || exitCode < -2147483648 || exitCode > 2147483647) {
       throw new Error('--exit-code must be a signed 32-bit integer.');
     }
     if (!values.file) throw new Error('--file is required.');
@@ -56,6 +57,7 @@ function main() {
       target: values.target?.trim() || '',
       content,
       isError: exitCode !== 0,
+      exitCode: values['exit-code'] === undefined ? undefined : exitCode,
     });
     console.log(`${stub}\nVault session: ${sessionId}\nExit code: ${exitCode}`);
     return exitCode;

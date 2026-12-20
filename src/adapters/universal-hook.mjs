@@ -16,7 +16,7 @@
 import { getDataDir, loadConfig, projectSessionId, sanitizeSessionId, touchActiveSession } from '../core/config.mjs';
 import { buildCompactionBlock } from '../core/compaction.mjs';
 import { extractTargetPathFromArgs, recordToolObservation } from '../core/ledger.mjs';
-import { extractSignalSummary, isAlreadyDistilled } from '../core/noise-trimmer.mjs';
+import { extractExitCode, extractSignalSummary, isAlreadyDistilled } from '../core/noise-trimmer.mjs';
 import { storeInVault } from '../core/vault.mjs';
 
 function normalizeEvent(rawEvent) {
@@ -30,14 +30,7 @@ function normalizeEvent(rawEvent) {
   return '';
 }
 
-function extractOutputText(payload) {
-  const candidate =
-    payload?.tool_response ??
-    payload?.tool_output ??
-    payload?.response ??
-    payload?.output ??
-    payload?.result;
-
+function extractOutputText(candidate) {
   if (typeof candidate === 'string') return candidate;
   if (candidate && typeof candidate === 'object') {
     if (typeof candidate.output === 'string') return candidate.output;
@@ -88,14 +81,12 @@ export function handleHookPayload(payload = {}, options = {}) {
           : payload?.input && typeof payload.input === 'object'
             ? payload.input
             : {};
-    const rawOut = extractOutputText(payload);
-    const isError = Boolean(
-      payload?.is_error ||
-        payload?.isError ||
-        payload?.error ||
-        payload?.tool_response?.is_error ||
-        payload?.tool_response?.error,
-    );
+    const result = payload.tool_response ?? payload.tool_output ?? payload.response ??
+      payload.output ?? payload.result ?? payload.error;
+    const rawOut = extractOutputText(result);
+    const exitCode = extractExitCode(result) ?? extractExitCode(payload);
+    const isError = Boolean(payload.is_error || payload.isError || payload.error ||
+      result?.is_error || result?.isError || result?.error);
     const target = extractTargetPathFromArgs(args);
 
     let refId = null;
@@ -110,7 +101,7 @@ export function handleHookPayload(payload = {}, options = {}) {
         {
           tool: toolName,
           target,
-          summary: extractSignalSummary(toolName, rawOut, target),
+          summary: extractSignalSummary(toolName, rawOut, target, exitCode),
           content: rawOut,
         },
         dataDir,
@@ -121,7 +112,7 @@ export function handleHookPayload(payload = {}, options = {}) {
     if (!isDryRun) {
       recordToolObservation(
         sessionId,
-        { tool: toolName, args, output: rawOut, isError, refId },
+        { tool: toolName, args, output: rawOut, isError, exitCode, refId, cwd: directory },
         dataDir,
       );
     }
