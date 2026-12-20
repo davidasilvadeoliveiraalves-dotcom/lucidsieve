@@ -25,7 +25,7 @@ Escolha o instalador da tabela e reinicie o agente. Use `npm run doctor` para ve
 | **OpenCode & Gambiarra Infinite** | `npm run install:opencode` | Sim | Sim | Sim (V1 + V2) | Sim (Epoch + Frontier + Small-Window) |
 | **Claude Code (`claude`)** | `npm run install:claude` | Sim (`~/.claude.json`) | Sim (`~/.claude/skills`) | Sim (`PostToolUse` + `PreCompact`) | Via Vault + Anti-Amnesia Ledger |
 | **Gemini CLI (`gemini`)** | `npm run install:gemini` | Sim (`~/.gemini/settings.json`) | Sim (`~/.gemini/skills`) | Sim (`AfterTool` + `PreCompress`) | Via Vault + Anti-Amnesia Ledger |
-| **OpenAI Codex CLI (`codex`)** | `npm run install:codex` | Sim (`~/.codex/config.toml`) | Sim (`~/.codex/skills`) | — | Via `lucidsieve_vault_store` + Recall/Pin |
+| **OpenAI Codex CLI (`codex`)** | `npm run install:codex` | Sim (`~/.codex/config.toml`) | Sim (`~/.codex/skills`) | — | Arquivamento por CLI/MCP e Recall/Pin |
 | **Cursor (`cursor`)** | `npm run install:cursor` | Sim (`~/.cursor/mcp.json`) | Sim (`.mdc` + skill) | — | Via `lucidsieve_vault_store` + Recall/Pin |
 
 Para instalar ou remover em **todos os 5 de uma vez**:
@@ -37,6 +37,20 @@ npm run uninstall:all
 ```
 
 ---
+
+## Arquivar logs extensos no Codex
+
+Redirecione a saída do comando para um arquivo e passe o caminho ao LucidSieve. O comando de arquivamento lê o texto do disco e imprime o diagnóstico resumido, a referência `#vNNN`, a sessão do Vault e o código de saída original.
+
+```powershell
+$archiveCli = 'C:\caminho\lucidsieve\src\cli\archive-log.mjs'
+$log = New-TemporaryFile
+npm.cmd test *> $log.FullName
+$testExit = $LASTEXITCODE
+node $archiveCli --file $log.FullName "--exit-code=$testExit" --target 'npm test'
+```
+
+O comando aceita UTF-8 e UTF-16LE com BOM, incluindo os logs redirecionados pelo Windows PowerShell. Se o pacote estiver instalado com os binários no PATH, use `lucidsieve-archive` no lugar de `node $archiveCli`. Para recuperar um trecho, chame `lucidsieve_vault_recall` com a referência e o `session_id` exibidos. Em caso de falha ao arquivar, a mensagem indica o arquivo que pode ser consultado localmente.
 
 ## Como funciona
 

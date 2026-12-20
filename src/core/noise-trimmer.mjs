@@ -293,6 +293,10 @@ export function buildVaultStub({
     const errorLines = lines.filter((l) => ERROR_LINE_REGEX.test(l)).slice(0, 6);
     if (errorLines.length > 0) {
       parts.push(`Key error lines:\n${errorLines.map((l) => '  ' + l.trim().slice(0, 160)).join('\n')}`);
+      const firstError = lines.indexOf(errorLines[0]);
+      const frame = lines.slice(firstError + 1, firstError + 5)
+        .find((line) => /^\s*at\s+.+:\d+:\d+\)?\s*$/.test(line));
+      if (frame) parts.push(`Location: ${frame.trim().slice(0, 160)}`);
     } else {
       const jsonDigest = distillJsonSummary(cleaned);
       if (jsonDigest) {

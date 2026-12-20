@@ -160,7 +160,9 @@ describe('Multi-Agent Installers & Uninstallers (Claude, Gemini, Codex, Cursor)'
       assert.match(content, /model = "gpt-5-codex"/);
       assert.match(content, /\[mcp_servers\.other\]/);
       assert.equal((content.match(/\[mcp_servers\.lucidsieve\]/g) || []).length, 1);
-      assert.equal(fs.existsSync(path.join(home, '.codex', 'skills', 'lucidsieve', 'SKILL.md')), true);
+      const skill = fs.readFileSync(path.join(home, '.codex', 'skills', 'lucidsieve', 'SKILL.md'), 'utf8');
+      assert.match(skill, /Run the local archive CLI with Node at \`[^\r\n]+archive-log\.mjs\`/);
+      assert.equal((skill.match(/Run the local archive CLI with Node/g) || []).length, 1);
 
       uninstallCodex({ homeDir: home });
       const after = fs.readFileSync(path.join(home, '.codex', 'config.toml'), 'utf8');

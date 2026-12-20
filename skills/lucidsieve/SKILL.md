@@ -12,7 +12,7 @@ LucidSieve keeps long coding sessions sharp by storing raw outputs losslessly in
 1. **Never guess around a Vault stub.** When you see `[LucidSieve Vault #vNNN ...]` and need exact code, logs, or stack frames, call:
    - `lucidsieve_vault_recall(ref_id="vNNN", start_line=1, end_line=120, max_chars=16000)` or `query="pattern"` (bounded by `max_chars` to avoid context flooding)
    - `lucidsieve_vault_search(query="symbolOrError")` to find which archived ref holds a detail.
-2. **Archive noisy logs when needed.** Call `lucidsieve_vault_store(content="...", tool="bash", target="npm test")` to store raw logs losslessly and get a compact signal digest with `#vNNN`.
+2. **Archive noisy command output from a file.** Before running a command expected to produce a long log, redirect stdout and stderr to a temporary file. Save the command's exit code and run `lucidsieve-archive --file <log> --exit-code=<code> --target <command>` or the installed Node entry point. The CLI returns a compact digest and preserves the command's exit code. Pass the reported Vault session as `session_id` when recalling its reference. For payloads already held as text, use `lucidsieve_vault_store`.
 3. **Pin what must NEVER be forgotten.** Whenever the user gives a hard constraint, or you lock an architectural decision, invariant, or bug root cause, call:
    - `lucidsieve_anchor_pin(category="decision|constraint|invariant|bug|next_step", key="short-id", value="concise rule")`
    Pinned items survive every compaction verbatim inside `<lucidsieve-anchor-ledger>`.
