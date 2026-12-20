@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { getDataDir, getSessionDir, sanitizeSessionId } from './config.mjs';
+import { buildVaultStub, extractSignalSummary } from './noise-trimmer.mjs';
 
 const INDEX_FILENAME = 'vault-index.json';
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
@@ -136,6 +137,16 @@ export function normalizeRefId(refId) {
 export function storeInVault(sessionId, payload, dataDir = getDataDir()) {
   const dir = getSessionDir(sessionId, dataDir);
   return withLock(dir, () => commitEntry(sessionId, payload, dataDir));
+}
+
+export function archiveToolOutput(sessionId, { tool, target, content, summary, isError }, dataDir) {
+  const entry = storeInVault(sessionId, {
+    tool,
+    target,
+    summary: summary || extractSignalSummary(tool, content, target),
+    content,
+  }, dataDir);
+  return buildVaultStub({ refId: entry.refId, tool, target, content, isError });
 }
 
 function commitEntry(cleanSession, payload, dataDir) {

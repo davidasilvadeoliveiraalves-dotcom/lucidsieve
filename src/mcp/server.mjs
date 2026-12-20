@@ -14,8 +14,7 @@
 
 import { getDataDir, loadConfig, projectMemoryDir, resolveSessionId } from '../core/config.mjs';
 import { loadLedger, pinAnchor, unpinAnchor } from '../core/ledger.mjs';
-import { buildVaultStub, extractSignalSummary } from '../core/noise-trimmer.mjs';
-import { listVaultIndex, recallFromVault, searchVault, storeInVault } from '../core/vault.mjs';
+import { archiveToolOutput, listVaultIndex, recallFromVault, searchVault } from '../core/vault.mjs';
 
 const SERVER_INFO = {
   name: 'lucidsieve',
@@ -349,23 +348,14 @@ export function handleToolCall(name, args = {}, dataDir = getDataDir()) {
     const toolLabel = String(args?.tool || 'archive').trim() || 'archive';
     const target = String(args?.target || '').trim();
     const isError = Boolean(args?.is_error);
-    const summary =
-      typeof args?.summary === 'string' && args.summary.trim()
-        ? args.summary.trim()
-        : extractSignalSummary(toolLabel, rawContent, target);
-    const entry = storeInVault(
-      sessionId,
-      { tool: toolLabel, target, summary, content: rawContent },
-      dataDir,
-    );
-    const stub = buildVaultStub({
-      refId: entry.refId,
+    const summary = typeof args?.summary === 'string' ? args.summary.trim() : '';
+    const stub = archiveToolOutput(sessionId, {
       tool: toolLabel,
       target,
       content: rawContent,
-      reason: 'archived',
+      summary,
       isError,
-    });
+    }, dataDir);
     return textResult(stub);
   }
 

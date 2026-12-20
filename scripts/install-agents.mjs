@@ -50,11 +50,16 @@ function writeJsonFile(filePath, data) {
   fs.writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
 }
 
-function copySkillFile(targetSkillPath, projectRoot = PROJECT_ROOT) {
+function copySkillFile(targetSkillPath, projectRoot = PROJECT_ROOT, usageNote = '') {
   const srcSkill = path.join(projectRoot, 'skills', 'lucidsieve', 'SKILL.md');
   if (!fs.existsSync(srcSkill)) return false;
   fs.mkdirSync(path.dirname(targetSkillPath), { recursive: true });
-  fs.copyFileSync(srcSkill, targetSkillPath);
+  if (usageNote) {
+    const skill = fs.readFileSync(srcSkill, 'utf8').trimEnd();
+    fs.writeFileSync(targetSkillPath, `${skill}\n\n${usageNote}\n`, 'utf8');
+  } else {
+    fs.copyFileSync(srcSkill, targetSkillPath);
+  }
   return true;
 }
 
@@ -246,7 +251,8 @@ export function installCodex({ homeDir = os.homedir(), projectRoot = PROJECT_ROO
   fs.writeFileSync(tomlPath, nextToml, 'utf8');
 
   const skillPath = path.join(homeDir, '.codex', 'skills', 'lucidsieve', 'SKILL.md');
-  copySkillFile(skillPath, projectRoot);
+  const archivePath = path.resolve(projectRoot, 'src', 'cli', 'archive-log.mjs');
+  copySkillFile(skillPath, projectRoot, `Run the local archive CLI with Node at \`${archivePath}\`.`);
 
   return { agent: 'codex', ok: true, files: [tomlPath, skillPath] };
 }

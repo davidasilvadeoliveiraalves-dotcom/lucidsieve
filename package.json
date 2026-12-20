@@ -12,7 +12,8 @@
   },
   "bin": {
     "lucidsieve-mcp": "./src/mcp/server.mjs",
-    "lucidsieve-hook": "./src/adapters/universal-hook.mjs"
+    "lucidsieve-hook": "./src/adapters/universal-hook.mjs",
+    "lucidsieve-archive": "./src/cli/archive-log.mjs"
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
